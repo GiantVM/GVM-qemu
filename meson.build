@@ -3752,6 +3752,7 @@ specific_fuzz_ss = ss.source_set()
 specific_ss = ss.source_set()
 if get_option('gvm')
   system_ss.add(files('system/gvm.c'))
+  specific_ss.add(when: 'CONFIG_KVM', if_true: files('gvm-router.c'))
 endif
 rust_devices_ss = ss.source_set()
 stub_ss = ss.source_set()
