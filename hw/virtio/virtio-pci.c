@@ -1212,14 +1212,29 @@ static bool virtio_pci_query_guest_notifiers(DeviceState *d)
     return msix_enabled(&proxy->pci_dev);
 }
 
+static bool virtio_pci_use_irqfd(VirtIOPCIProxy *proxy)
+{
+    /*
+     * Keep ioeventfd kicks, but dispatch aggregated SCSI completions via
+     * the virtio guest notifier and normal MSI-X injection. Direct irqfd
+     * delivery can strand requests targeting another owner's vCPU.
+     * Use the same policy when the guest reprograms a live vector.
+     */
+    if (proxy->pci_dev.ddev_aggregate && ddev_pci_enabled() &&
+        object_dynamic_cast(OBJECT(proxy), "virtio-scsi-pci")) {
+        return false;
+    }
+    return msix_enabled(&proxy->pci_dev) && kvm_msi_via_irqfd_enabled() &&
+           !ddev_pci_userspace_msi();
+}
+
 static int virtio_pci_set_guest_notifiers(DeviceState *d, int nvqs, bool assign)
 {
     VirtIOPCIProxy *proxy = to_virtio_pci_proxy(d);
     VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
     VirtioDeviceClass *k = VIRTIO_DEVICE_GET_CLASS(vdev);
     int r, n;
-    bool with_irqfd = msix_enabled(&proxy->pci_dev) &&
-        kvm_msi_via_irqfd_enabled() && !ddev_pci_userspace_msi();
+    bool with_irqfd = virtio_pci_use_irqfd(proxy);
 
     nvqs = MIN(nvqs, VIRTIO_QUEUE_MAX);
 
@@ -1423,8 +1438,7 @@ static void virtio_pci_set_vector(VirtIODevice *vdev,
                                   uint16_t new_vector)
 {
     bool kvm_irqfd = (vdev->status & VIRTIO_CONFIG_S_DRIVER_OK) &&
-        msix_enabled(&proxy->pci_dev) && kvm_msi_via_irqfd_enabled() &&
-        !ddev_pci_userspace_msi();
+        virtio_pci_use_irqfd(proxy);
 
     if (new_vector == old_vector) {
         return;
