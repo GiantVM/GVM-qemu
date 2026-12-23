@@ -1,0 +1,40 @@
+GiantVM virtual time on x86
+===========================
+
+Build with ``--enable-gvm``. Use the same QEMU and KVM versions on every
+owner. A network DSM machine with a stable, nonstop host TSC, hardware
+TSC scaling and matching nominal TSC frequencies calibrates automatically.
+Plain KVM and same-host SHM do not start this service. Hosts without
+KVM_CAP_GVM_TSC or with a custom, mismatched guest TSC frequency retain
+legacy kvmclock synchronization. Do not mix calibrated and legacy owners.
+
+Allow TCP port 47852 on the first address in ``-local-cpu iplist`` from
+the other owners. Use an isolated, trusted cluster network. This port is
+reserved for the clock service, including when DSM uses RDMA. Each peer
+uses an independent connection. A rate estimate needs at least ten bursts
+100 ms apart. The service first tries InfiniBand UD on port 1 of the
+adapter for that address, preferring hardware completion timestamps.
+It can use software timestamps with UD or fall back to TCP. The memory
+transport is independent. No host clock is set. No HPET environment
+variables, guest changes or reserved guest pages are required.
+
+The primary defines the virtual TSC epoch. Other owners fit frequency
+and phase using the minimum-delay exchange of each burst and up to 32
+recent points. The first model sets the initial TSC. Subsequent changes
+preserve the model value at the update instant and slew phase at up to
+50 ppm. KVM applies the model to local vCPUs and derives pvclock time
+from the same timeline. If the control connection closes, the last
+rate remains in effect and synchronization can degrade. Restart the
+cluster to re-establish the channel.
+
+With ``-cpu host`` Linux may prefer kvm-clock. On hosts supporting invariant
+TSC, ``-cpu host,+invtsc`` allows stock Linux to select tsc. This restricts
+migration. Do not assume live migration, save/restore or suspend preserves
+a distributed epoch. Network DSM masks kvm-pv-ipi and kvm-pv-tlb-flush
+so the guest uses the distributed interrupt path.
+
+Check the peer log for ``GVM TSC:`` and the guest's
+``/sys/devices/system/clocksource/clocksource0/current_clocksource``.
+RDTSC reads do not require DSM or a network round trip. Linux timekeeping
+metadata, including VVAR, still uses normal guest memory. Calibration
+cannot guarantee strict ordering of arbitrarily close cross-host reads.

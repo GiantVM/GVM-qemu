@@ -5,6 +5,8 @@
 /* Selected once by -gvm-transport tcp|rdma|shm, shared by all GVM channels. */
 /* Framed backend: TCP sockets or shared-memory queues. */
 extern bool gvm_transport_tcp;
+extern bool gvm_tsc_active;
+void gvm_tsc_start(unsigned node, int guest_khz);
 void gvm_transport_close(int fd);
 void gvm_transport_shutdown(int fd);
 /* Set only for explicit cluster shutdown/exit, never on a network error. */

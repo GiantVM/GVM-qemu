@@ -871,6 +871,7 @@ void pc_memory_init(PCMachineState *pcms,
             error_report("Enable kernel DSM failed: %s", strerror(-ret));
             exit(EXIT_FAILURE);
         }
+        gvm_tsc_start(params.dsm_index, cpu->env.tsc_khz);
         printf("start kvm dsm server, total memory size: %lu\n",
                 machine->ram_size);
     }

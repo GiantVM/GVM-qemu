@@ -26,6 +26,9 @@
 #include "hw/qdev-properties.h"
 #include "qapi/error.h"
 #include "interrupt-router.h"
+#ifdef CONFIG_GVM
+#include "migration/gvm-transport.h"
+#endif
 
 #include <linux/kvm.h>
 #include "standard-headers/asm-x86/kvm_para.h"
@@ -193,6 +196,12 @@ static void kvmclock_vm_state_change(void *opaque, bool running,
 
         data.clock = s->clock;
 
+#ifdef CONFIG_GVM
+        if (gvm_tsc_active) {
+            /* All owners already use the same running TSC epoch. */
+            goto clock_ready;
+        }
+#endif
         /* AP should get BSP kvmclock and apply it to its own kvmclock */
         if (local_cpus != smp_cpus && local_cpu_start_index != 0) {
             struct timespec begin_ts, end_ts;
@@ -216,6 +225,9 @@ static void kvmclock_vm_state_change(void *opaque, bool running,
             abort();
         }
 
+#ifdef CONFIG_GVM
+clock_ready:
+#endif
         if (!cap_clock_ctrl) {
             return;
         }
