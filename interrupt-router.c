@@ -298,7 +298,9 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         DDevPCIResponse response = { .status = -EINVAL };
         if (hdr->data_len == sizeof(int32_t) + sizeof(request)) {
             memcpy(&request, ptr, sizeof(request));
-            ddev_pci_dispatch(&request, &response);
+            if (request.operation != DDEV_PCI_BRIDGE_WRITE || peer_id == 0) {
+                ddev_pci_dispatch(&request, &response);
+            }
         }
         rdma_router_send_response(peer_id, DDEV_PCI, hdr->sequence,
                                   &response, sizeof(response));
@@ -367,9 +369,9 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         /* 执行 PIO */
         kvm_handle_remote_io(port, attrs, pio_data, direction, size, count);
         
-        /* 如果是输入操作，需要回复 */
-        if (direction == KVM_EXIT_IO_IN && hdr->flags == 0) {
-            rdma_router_send_response(peer_id, PIO, hdr->sequence, 
+        /* A synchronous CONFIG_ADDRESS write also requests a reply. */
+        if (hdr->flags == 0) {
+            rdma_router_send_response(peer_id, PIO, hdr->sequence,
                                       pio_data, count * size);
         }
         break;
@@ -733,6 +735,18 @@ void pio_forwarding(uint16_t port, MemTxAttrs attrs, void *data, int direction,
                 size_t resp_len;
                 rdma_router_send_request(i, PIO, msg_data, data_size, 
                                         data, &resp_len);
+            } else if (port == 0xcf8 && size == 4 && count == 1 &&
+                       ddev_pci_enabled()) {
+                /* Drain preceding config writes before scanning another BDF. */
+                uint32_t ack;
+                size_t len;
+
+                if (rdma_router_call(i, PIO, msg_data, data_size,
+                                     &ack, sizeof(ack), &len, 30000) < 0 ||
+                    len != sizeof(ack) || memcmp(&ack, data, sizeof(ack))) {
+                    error_report("GVM PCI address sync failed on peer %d", i);
+                    exit(EXIT_FAILURE);
+                }
             } else {
                 /* 不需要响应 */
                 rdma_router_send_request(i, PIO, msg_data, data_size, 

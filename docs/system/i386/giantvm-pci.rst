@@ -53,6 +53,39 @@ the proximity domain through ACPI when a corresponding guest NUMA node
 exists. Linux may inherit locality from the root bus and report -1 for
 individual devices on a shared bus.
 
+Two-node Q35 placement
+----------------------
+
+Linux on x86 normally inherits PCI locality from the root bus. To expose
+the owning node in sysfs, load the same topology on both owners before
+their local endpoints. This example assumes two guest NUMA nodes numbered
+0 and 1. It reserves slots 1a and 1b on pcie.0 and creates two PCIe
+expander buses with separate storage and network root ports.
+
+On owner 0 set N=0 and on owner 1 set N=1. Keep the local drive and
+netdev definitions from the example above. Replace the two endpoint
+options with the following arguments, using the path to the source tree::
+
+  -readconfig docs/config/gvm-q35-numa.cfg \
+  -device virtio-scsi-pci,id=scsi,bus=ep${N},ddev-aggregate=on \
+  -device scsi-hd,drive=data,bus=scsi.0 \
+  -device virtio-net-pci,netdev=wire,bus=net${N},ddev-aggregate=on,mac=52:54:00:01:00:0${N},romfile=
+
+Endpoints behind root ports require explicit aggregation. Assign unique
+MAC addresses because each port can have a device at slot zero.
+For virtio-blk replace both SCSI options with a single
+``-device virtio-blk-pci,drive=data,bus=ep${N},ddev-aggregate=on``.
+The original shared-bus layout remains available without this file.
+
+With the supplied topology, check the four endpoints from the guest::
+
+  for bus in 41 42 81 82; do
+      cat /sys/bus/pci/devices/0000:$bus:00.0/numa_node
+  done
+
+The expected nodes in bus order are 0, 0, 1 and 1. Disk enumeration
+order can differ between boots.
+
 Compatibility and interrupts
 ----------------------------
 
@@ -66,16 +99,18 @@ With KVM IRQ links, KVM routes MSI and MSI-X messages to local or remote
 vCPUs. SHM and legacy hosts retain userspace MSI delivery. INTx uses
 the primary IOAPIC. No private I/O or VFIO options are needed here.
 
+Aggregated virtio-scsi keeps the normal queue count and ioeventfd
+settings. QEMU handles guest completion notifications and injects MSI-X
+through the normal interrupt route instead of binding the event directly
+to an irqfd. Use matching QEMU versions for PCI address acknowledgements
+and PCIe bridge synchronization.
+
 Known limitations
 -----------------
 
-This is initial functional support. A nested TCP boot with default
-virtio-scsi queues stalled during discovery. For a conservative SCSI
-test use ``-device virtio-scsi-pci,id=scsi,num_queues=1,ioeventfd=off``
-and ``-device scsi-hd,bus=scsi.0,drive=data``. Four-vCPU nested SHM
-tests of NVMe and e1000e also showed intermittent stalls. Use disposable
-disks for validation. Treat missing packets or timeouts as failures
-even if the guest eventually boots.
+Four-vCPU nested SHM tests of NVMe and e1000e showed intermittent
+stalls. Use disposable disks for validation. Treat missing packets or
+timeouts as failures even if the guest eventually boots.
 
 Guest smoke test
 ----------------

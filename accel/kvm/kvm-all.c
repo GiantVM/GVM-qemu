@@ -2813,7 +2813,10 @@ static void kvm_handle_io(uint16_t port, MemTxAttrs attrs, void *data, int direc
          *  The `KVM_EXIT_IO_OUT` means writes to these ports, the "out" here
          *  means the data flows out from guest (and thus KVM).
          */
-        if ((port == 0xCF8 || port == 0xCFC || port == 0xCFE || port == 126) && direction == KVM_EXIT_IO_OUT) {
+        /* Firmware can program PCI_SECONDARY_BUS with a byte at 0xcfd. */
+        if (direction == KVM_EXIT_IO_OUT &&
+            (port == 0xcf8 || port == 0xcfc || port == 0xcfe || port == 126 ||
+             ((port == 0xcfd || port == 0xcff) && ddev_pci_enabled()))) {
             pio_forwarding(port, attrs, data, direction, size, count, true);
         }
         return;

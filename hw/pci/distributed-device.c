@@ -16,8 +16,10 @@
 #include "exec/address-spaces.h"
 #include "hw/boards.h"
 #include "hw/pci/distributed-device.h"
+#include "hw/pci/pci_bridge.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/pci/pci_host.h"
+#include "hw/pci/pcie_host.h"
 #include "pci-internal.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
@@ -1320,13 +1322,62 @@ static void iommu_dispatch(const DDevPCIRequest *req, DDevPCIResponse *resp)
     }
 }
 
+/*
+ * ECAM writes reach the primary host, unlike legacy PCI port writes.
+ * Replicate bridge configuration so owner-side BAR transactions pass
+ * through the same bus numbers and decode windows as the primary.
+ */
+static void ddev_pci_bridge_write(PCIDevice *dev, uint32_t addr, uint32_t value,
+                           unsigned len)
+{
+    if (!directory || local_node || qatomic_read(&empty_directory) ||
+        !IS_PCI_BRIDGE(dev)) {
+        return;
+    }
+
+    DDevPCIRequest req = {
+        .operation = DDEV_PCI_BRIDGE_WRITE,
+        .device_id = (pci_dev_bus_num(dev) << 8) | dev->devfn,
+        .offset = addr,
+        .value = value,
+        .size = len,
+    };
+
+    for (unsigned peer = 1; peer < node_count; peer++) {
+        DDevPCIResponse resp;
+
+        execute(peer, &req, &resp);
+    }
+}
+
 void ddev_pci_dispatch(const DDevPCIRequest *req, DDevPCIResponse *resp)
 {
     unsigned index = req->device_id % DDEV_MAX_DEVICES;
     PCIDevice *dev;
     bool locked = bql_locked();
     uint8_t data[8];
-    DDevPCIDescriptor *d = descriptor(req->device_id);
+    DDevPCIDescriptor *d;
+
+    if (req->operation == DDEV_PCI_BRIDGE_WRITE) {
+        *resp = (DDevPCIResponse) { .status = -EINVAL };
+        if (!directory || !local_node || req->device_id > UINT16_MAX ||
+            !(req->size == 1 || req->size == 2 || req->size == 4)) {
+            return;
+        }
+        if (!locked) {
+            bql_lock();
+        }
+        dev = pci_find_device(root_bus, req->device_id >> 8,
+                              req->device_id & 0xff);
+        if (dev && IS_PCI_BRIDGE(dev) &&
+            req->offset <= pci_config_size(dev) - req->size) {
+            pci_host_config_write_common(dev, req->offset, pci_config_size(dev),
+                                         req->value, req->size);
+            resp->status = 0;
+        }
+        goto out;
+    }
+    d = descriptor(req->device_id);
     if (req->operation == DDEV_IOMMU_READ ||
         req->operation == DDEV_IOMMU_WRITE) {
         iommu_dispatch(req, resp);
@@ -1751,11 +1802,24 @@ bool ddev_pci_handle_pio(uint16_t port, MemTxAttrs attrs, void *data,
                     ((pci_dev_bus_num(dev) << 8) | dev->devfn) == bdf;
             }
         }
-        if (configuration) {
+        if (configuration && size <= 0xd00 - port &&
+            (size == 1 || size == 2 || size == 4)) {
+            /*
+             * Use the latched address directly. An owner RPC drops the BQL,
+             * so holding the host's pci-conf-data region across the RPC
+             * can cause a concurrent access to be rejected as reentrant.
+             */
+            uint32_t reg = address | (port & 3);
+            BQL_LOCK_GUARD();
+
             for (i = 0; i < count; i++) {
-                address_space_rw(&address_space_io, port, attrs,
-                                  bytes + i * size, size,
-                                  direction == KVM_EXIT_IO_OUT);
+                uint8_t *p = bytes + i * size;
+
+                if (direction == KVM_EXIT_IO_OUT) {
+                    pci_data_write(root_bus, reg, ldn_le_p(p, size), size);
+                } else {
+                    stn_le_p(p, size, pci_data_read(root_bus, reg, size));
+                }
             }
             return true;
         }
@@ -1765,6 +1829,59 @@ bool ddev_pci_handle_pio(uint16_t port, MemTxAttrs attrs, void *data,
                          direction == KVM_EXIT_IO_OUT)) {
             return false;
         }
+    }
+    return true;
+}
+
+/*
+ * A proxy configuration access can sleep waiting for the owner. Resolve
+ * ECAM before entering the shared host bridge MemoryRegion, just as for
+ * configuration ports. Only handle mapped, naturally aligned accesses.
+ */
+static bool ddev_pci_ecam(hwaddr addr, uint8_t *data, unsigned size, bool write)
+{
+    PCIExpressHost *host;
+    PCIDevice *dev;
+    MemoryRegionSection section;
+    hwaddr offset;
+    uint32_t reg;
+
+    if (!directory || local_node || qatomic_read(&empty_directory) ||
+        !(size == 1 || size == 2 || size == 4) || (addr & (size - 1))) {
+        return false;
+    }
+
+    BQL_LOCK_GUARD();
+    host = (PCIExpressHost *)object_dynamic_cast(OBJECT(BUS(root_bus)->parent),
+                                                 TYPE_PCIE_HOST_BRIDGE);
+    if (!host || host->base_addr == PCIE_BASE_ADDR_UNMAPPED ||
+        addr < host->base_addr || addr - host->base_addr >= host->size) {
+        return false;
+    }
+    section = memory_region_find(get_system_memory(), addr, size);
+    memory_region_unref(section.mr);
+    if (section.mr != &host->mmio) {
+        return false;
+    }
+    offset = addr - host->base_addr;
+    reg = PCIE_MMCFG_CONFOFFSET(offset);
+    dev = pci_find_device(root_bus, PCIE_MMCFG_BUS(offset),
+                          PCIE_MMCFG_DEVFN(offset));
+    if (!dev || (!IS_PCI_BRIDGE(dev) &&
+                 !object_dynamic_cast(OBJECT(dev), TYPE_DDEV_REMOTE_PCI))) {
+        return false;
+    }
+    if (write) {
+        uint32_t value = ldn_le_p(data, size);
+
+        pci_host_config_write_common(dev, reg, pci_config_size(dev), value, size);
+        if (reg + size <= pci_config_size(dev)) {
+            ddev_pci_bridge_write(dev, reg, value, size);
+        }
+    } else {
+        stn_le_p(data, size, pci_host_config_read_common(dev, reg,
+                                                         pci_config_size(dev),
+                                                         size));
     }
     return true;
 }
@@ -1796,5 +1913,6 @@ bool ddev_pci_handle_mmio(hwaddr addr, MemTxAttrs attrs, uint8_t *data,
         }
         return true;
     }
-    return bar_access(addr, false, data, size, write);
+    return bar_access(addr, false, data, size, write) ||
+           ddev_pci_ecam(addr, data, size, write);
 }

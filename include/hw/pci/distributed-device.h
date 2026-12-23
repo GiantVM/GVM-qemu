@@ -15,6 +15,7 @@ enum {
     DDEV_PCI_RESET,
     DDEV_IOMMU_READ,
     DDEV_IOMMU_WRITE,
+    DDEV_PCI_BRIDGE_WRITE,
 };
 
 /* Same-version peers; fixed-width requests contain no host pointers. */
