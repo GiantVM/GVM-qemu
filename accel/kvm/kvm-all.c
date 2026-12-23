@@ -2702,6 +2702,23 @@ static int kvm_init(MachineState *ms)
         goto err;
     }
 
+#ifdef CONFIG_GVM
+    if (local_cpus > 0 && local_cpus < ms->smp.cpus) {
+        ms->gvm_irq_links = !shm_path &&
+            kvm_check_extension(s, KVM_CAP_GVM_IRQ_LINKS) > 0;
+        if (!s->kernel_irqchip_allowed) {
+            error_report("GiantVM requires an in-kernel LAPIC");
+            return -EINVAL;
+        }
+        if (!ms->gvm_irq_links) {
+            if (s->kernel_irqchip_split == ON_OFF_AUTO_OFF) {
+                error_report("GiantVM needs KVM IRQ links or kernel-irqchip=split");
+                return -EINVAL;
+            }
+            s->kernel_irqchip_split = ON_OFF_AUTO_ON;
+        }
+    }
+#endif
     if (s->kernel_irqchip_split == ON_OFF_AUTO_AUTO) {
         s->kernel_irqchip_split = mc->default_kernel_irqchip_split ? ON_OFF_AUTO_ON : ON_OFF_AUTO_OFF;
     }

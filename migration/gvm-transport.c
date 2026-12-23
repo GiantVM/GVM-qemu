@@ -100,6 +100,11 @@ int gvm_tcp_listen(const char *host, int port)
 
 int gvm_tcp_connect(const char *host, int port)
 {
+    return gvm_tcp_connect_from(NULL, host, port);
+}
+
+int gvm_tcp_connect_from(const char *source, const char *host, int port)
+{
     if (gvm_transport_shm) return gvm_shm_connect(port);
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
     int64_t deadline = tcp_ms() + 30000;
@@ -112,6 +117,15 @@ int gvm_tcp_connect(const char *host, int port)
         socklen_t len = sizeof(err);
         if (fd < 0) {
             return -errno;
+        }
+        if (source) {
+            struct sockaddr_in local = { .sin_family = AF_INET };
+
+            if (inet_pton(AF_INET, source, &local.sin_addr) != 1 ||
+                bind(fd, (struct sockaddr *)&local, sizeof(local))) {
+                close(fd);
+                return -EADDRNOTAVAIL;
+            }
         }
         int ret = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
         if (!ret) {

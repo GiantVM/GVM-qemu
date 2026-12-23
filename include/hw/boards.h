@@ -421,6 +421,7 @@ struct MachineState {
     int local_cpus;
     int local_cpu_start_index;
     int qemu_nums;
+    bool gvm_irq_links;
     const char *cluster_iplist;
 };
 

@@ -30,8 +30,8 @@ cluster to re-establish the channel.
 With ``-cpu host`` Linux may prefer kvm-clock. On hosts supporting invariant
 TSC, ``-cpu host,+invtsc`` allows stock Linux to select tsc. This restricts
 migration. Do not assume live migration, save/restore or suspend preserves
-a distributed epoch. Network DSM masks kvm-pv-ipi and kvm-pv-tlb-flush
-so the guest uses the distributed interrupt path.
+a distributed epoch. Network DSM masks kvm-pv-tlb-flush and exposes
+kvm-pv-ipi only with KVM IRQ links.
 
 Check the peer log for ``GVM TSC:`` and the guest's
 ``/sys/devices/system/clocksource/clocksource0/current_clocksource``.

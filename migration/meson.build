@@ -40,7 +40,7 @@ endif
 system_ss.add(when: rdma, if_true: files('rdma.c'))
 if gvm
   system_ss.add(files('gvm-transport.c', 'gvm-shm.c', 'rdma-gvm.c'), rdma)
-  specific_ss.add(files('gvm-private-io.c', 'gvm-tsc.c'), rdma)
+  specific_ss.add(files('gvm-private-io.c', 'gvm-tsc.c', 'gvm-irq.c'), rdma)
 endif
 system_ss.add(when: zstd, if_true: files('multifd-zstd.c'))
 system_ss.add(when: qpl, if_true: files('multifd-qpl.c'))

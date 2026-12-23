@@ -2189,15 +2189,13 @@ int kvm_arch_init_vcpu(CPUState *cs)
         c = &cpuid_data.entries[cpuid_i++];
         c->function = KVM_CPUID_FEATURES | kvm_base;
 #ifdef CONFIG_GVM
-        /*
-         * KVM's PV IPI bitmap and PV remote TLB flush assume a single
-         * owner of the APIC map and steal-time records. Network DSM
-         * needs the guest to use the distributed APIC path instead.
-         */
         MachineState *ms = MACHINE(qdev_get_machine());
-        if (ms->qemu_nums > 1 && !ms->shm_path) {
-            env->features[FEAT_KVM] &= ~((1U << KVM_FEATURE_PV_SEND_IPI) |
-                                         (1U << KVM_FEATURE_PV_TLB_FLUSH));
+        if (ms->qemu_nums > 1) {
+            /* Remote steal-time records are still not coherent. */
+            env->features[FEAT_KVM] &= ~(1U << KVM_FEATURE_PV_TLB_FLUSH);
+            if (!ms->gvm_irq_links) {
+                env->features[FEAT_KVM] &= ~(1U << KVM_FEATURE_PV_SEND_IPI);
+            }
         }
 #endif
         c->eax = env->features[FEAT_KVM];
