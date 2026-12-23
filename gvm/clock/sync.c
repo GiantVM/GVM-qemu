@@ -329,9 +329,6 @@ static void *calibrate(void *opaque)
                 }
                 if (!started) {
                     started = true;
-                    fprintf(stderr, "GVM clock: %s, %u kHz, %d ppb\n",
-                            !ib ? "TCP" : hws.sw ? "IB software" : "NIC hardware",
-                            khz, sample.rate_ppb);
                     active = true;
                     qemu_sem_post(&ready);
                 }

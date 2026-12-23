@@ -58,7 +58,6 @@ static void *kvm_vcpu_thread_fn(void *arg)
         } while (!cpu->unplug || cpu_can_run(cpu));
     }
     else {
-        printf("CPU %d is remote CPU, pause\n", cpu->cpu_index);
         bql_unlock();
         qemu_wait_remote_cpu(cpu);
         /* The common vCPU teardown runs with the BQL held. */

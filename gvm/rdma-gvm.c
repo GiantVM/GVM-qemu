@@ -16,24 +16,6 @@
 #include <time.h>
 #include <stdbool.h> 
 
-// #define RDMA_DEBUG
-
-#ifdef RDMA_DEBUG
-#define debugf(...) printf(__VA_ARGS__)
-#else
-#define debugf(...) do {} while(0)
-#endif
-
-
-// pending response 
-typedef struct pending_response {
-    uint64_t sequence;
-    uint8_t data[RDMA_BUFFER_SIZE];
-    size_t data_len;
-    struct pending_response *next;
-} pending_response_t;
-
-// RDMA 连接
 typedef struct {
     int tcp_fd; /* -1 for RDMA. */
     struct rdma_cm_id *cm_id;
@@ -43,22 +25,18 @@ typedef struct {
     bool cq_wait_enabled, cq_armed;
     struct ibv_qp *qp;
     
-    // Send buffers
     void *send_bufs[RDMA_BUFFER_COUNT];
     struct ibv_mr *send_mrs[RDMA_BUFFER_COUNT];
-    int send_free_mask;  // legacy field; the serialized sender uses buffer 0
     bool failed;
     
-    // Recv buffers
     void *recv_bufs[RDMA_BUFFER_COUNT];
     struct ibv_mr *recv_mrs[RDMA_BUFFER_COUNT];
     
     pthread_mutex_t send_lock;
     pthread_mutex_t recv_lock;
     
-    uint64_t next_seq;  // 下一个发送的序列号
+    uint64_t next_seq;
 
-    pending_response_t *response_queue;
     pthread_mutex_t response_lock;
 } rdma_conn_t;
 
@@ -80,11 +58,10 @@ typedef struct RdmaRouterContext {
     int local_id;
     int total_nodes;
     
-    // 🔑 四条连接
-    rdma_conn_t **request_conns;           // 发送请求
-    rdma_conn_t **response_for_req_conns;  // 接收对我请求的响应
-    rdma_conn_t **recv_conns;              // 接收请求
-    rdma_conn_t **reply_for_recv_conns;    // 发送对请求的回复
+    rdma_conn_t **request_conns;
+    rdma_conn_t **response_for_req_conns;
+    rdma_conn_t **recv_conns;
+    rdma_conn_t **reply_for_recv_conns;
     
     pthread_t *recv_threads;
     router_worker_t *workers;
@@ -97,19 +74,16 @@ typedef struct RdmaRouterContext {
 
 static RdmaRouterContext g_ctx = { .stop_fd = -1 };
 
-// 消息处理回调
 typedef int (*msg_handler_t)(int peer_id, rdma_msg_header_t *hdr, void *data);
 static msg_handler_t g_msg_handler = NULL;
 static msg_handler_t g_control_handler;
 
-// 前向声明
 static int create_connection(const char *host, int port, struct rdma_cm_id *server_cm_id, rdma_conn_t **out_conn, bool event_receive);
 static int post_all_recvs(rdma_conn_t *conn);
 static int rdma_send_msg(rdma_conn_t *conn, rdma_msg_header_t *hdr, const void *data);
 static int rdma_wait_completion(rdma_conn_t *conn, struct ibv_wc *wc);
 static void* recv_thread_func(void *arg);
 static void *request_worker_func(void *arg);
-
 
 /* Preserve the independent request/reply streams and control/worker split. */
 static rdma_conn_t *tcp_router_connection(int fd, int peer, int channel)
@@ -246,10 +220,8 @@ int rdma_router_set_rpc_spin_ns(uint64_t budget)
     return 0;
 }
 
-// ============ 初始化 ============
 int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
 {
-    debugf("[RDMA Router] Initializing local_id=%d, total=%d\n", local_id, total_nodes);
 
     if (total_nodes < 2 || total_nodes > 16 || base_port < 1 ||
         (uint64_t)base_port + 2 * total_nodes * total_nodes > 65536) {
@@ -285,7 +257,6 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
         }
         goto start_workers;
     }
-    // ========== 创建所有 listener ==========
     struct rdma_cm_id ***listeners = calloc(total_nodes, sizeof(struct rdma_cm_id**));
     for (int i = 0; i < total_nodes; i++) {
         listeners[i] = calloc(2, sizeof(struct rdma_cm_id*));
@@ -294,7 +265,6 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
     for (int i = 0; i < total_nodes; i++) {
         if (i == local_id) continue;
         
-        // Listener 1: 接收请求
         int port1 = base_port + i * total_nodes * 2 + local_id * 2;
         struct rdma_cm_id *listen_id1;
         struct rdma_event_channel *cm_channel1 = rdma_create_event_channel();
@@ -309,11 +279,7 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
         rdma_bind_addr(listen_id1, (struct sockaddr*)&addr1);
         rdma_listen(listen_id1, 10);
         listeners[i][0] = listen_id1;
-        
-        debugf("[RDMA Router] Listening on %s:%d for requests from peer %d\n", 
-               hosts[local_id], port1, i);
-        
-        // Listener 2: 接收响应
+
         int port2 = base_port + i * total_nodes * 2 + local_id * 2 + 1;
         struct rdma_cm_id *listen_id2;
         struct rdma_event_channel *cm_channel2 = rdma_create_event_channel();
@@ -329,26 +295,18 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
         rdma_listen(listen_id2, 10);
         listeners[i][1] = listen_id2;
         
-        debugf("[RDMA Router] Listening on %s:%d for responses from peer %d\n",
-               hosts[local_id], port2, i);
     }
     
-    debugf("[RDMA Router] Waiting for all listeners to be ready...\n");
     sleep(5);
     
-    // ========== 🔑 关键改动：逐对建立连接 ==========
+    /* Pair peers in node order. The lower ID connects first. */
     for (int i = 0; i < total_nodes; i++) {
         if (i == local_id) continue;
         
         if (local_id < i) {
-            // ===== 我的 ID 小，我先主动连接，再被动接受 =====
-            
-            debugf("[RDMA Router] Establishing connections with peer %d (I connect first)...\n", i);
-            
-            // 步骤1：主动连接 2 条
+
             int port1 = base_port + local_id * total_nodes * 2 + i * 2;
             rdma_conn_t *conn1;
-            debugf("[RDMA] Connecting to %s:%d (request channel)\n", hosts[i], port1);
             int retry = 0;
             while (retry < 60) {
                 if (create_connection(hosts[i], port1, NULL, &conn1, false) == 0) {
@@ -362,11 +320,9 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
                 return -1;
             }
             g_ctx.request_conns[i] = conn1;
-            debugf("[RDMA Router] Connected request channel to peer %d\n", i);
             
             int port2 = base_port + local_id * total_nodes * 2 + i * 2 + 1;
             rdma_conn_t *conn2;
-            debugf("[RDMA] Connecting to %s:%d (reply channel)\n", hosts[i], port2);
             retry = 0;
             while (retry < 60) {
                 if (create_connection(hosts[i], port2, NULL, &conn2, false) == 0) {
@@ -380,10 +336,7 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
                 return -1;
             }
             g_ctx.reply_for_recv_conns[i] = conn2;
-            debugf("[RDMA Router] Connected reply channel to peer %d\n", i);
             
-            // 步骤2：被动接受 2 条（对方会连接我）
-            debugf("[RDMA Router] Waiting for request connection from peer %d...\n", i);
             struct rdma_cm_event *event1;
             rdma_get_cm_event(listeners[i][0]->channel, &event1);
             if (event1->event != RDMA_CM_EVENT_CONNECT_REQUEST) {
@@ -428,10 +381,7 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
             
             g_ctx.recv_conns[i] = recv_conn;
             rdma_destroy_id(listeners[i][0]);
-            debugf("[RDMA Router] Accepted request connection from peer %d\n", i);
             
-            // 接受响应连接
-            debugf("[RDMA Router] Waiting for response connection from peer %d...\n", i);
             struct rdma_cm_event *event2;
             rdma_get_cm_event(listeners[i][1]->channel, &event2);
             if (event2->event != RDMA_CM_EVENT_CONNECT_REQUEST) {
@@ -476,17 +426,9 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
             
             g_ctx.response_for_req_conns[i] = resp_conn;
             rdma_destroy_id(listeners[i][1]);
-            debugf("[RDMA Router] Accepted response connection from peer %d\n", i);
-            
-            debugf("[RDMA Router] All 4 connections established with peer %d\n", i);
-            
+
         } else {
-            // ===== 我的 ID 大，我先被动接受，再主动连接 =====
-            
-            debugf("[RDMA Router] Establishing connections with peer %d (I accept first)...\n", i);
-            
-            // 步骤1：被动接受 2 条（对方会先连接我）
-            debugf("[RDMA Router] Waiting for request connection from peer %d...\n", i);
+
             struct rdma_cm_event *event1;
             rdma_get_cm_event(listeners[i][0]->channel, &event1);
             if (event1->event != RDMA_CM_EVENT_CONNECT_REQUEST) {
@@ -531,10 +473,7 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
             
             g_ctx.recv_conns[i] = recv_conn;
             rdma_destroy_id(listeners[i][0]);
-            debugf("[RDMA Router] Accepted request connection from peer %d\n", i);
             
-            // 接受响应连接
-            debugf("[RDMA Router] Waiting for response connection from peer %d...\n", i);
             struct rdma_cm_event *event2;
             rdma_get_cm_event(listeners[i][1]->channel, &event2);
             if (event2->event != RDMA_CM_EVENT_CONNECT_REQUEST) {
@@ -579,12 +518,9 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
             
             g_ctx.response_for_req_conns[i] = resp_conn;
             rdma_destroy_id(listeners[i][1]);
-            debugf("[RDMA Router] Accepted response connection from peer %d\n", i);
             
-            // 步骤2：主动连接 2 条
             int port1 = base_port + local_id * total_nodes * 2 + i * 2;
             rdma_conn_t *conn1;
-            debugf("[RDMA] Connecting to %s:%d (request channel)\n", hosts[i], port1);
             int retry = 0;
             while (retry < 60) {
                 if (create_connection(hosts[i], port1, NULL, &conn1, false) == 0) {
@@ -598,11 +534,9 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
                 return -1;
             }
             g_ctx.request_conns[i] = conn1;
-            debugf("[RDMA Router] Connected request channel to peer %d\n", i);
             
             int port2 = base_port + local_id * total_nodes * 2 + i * 2 + 1;
             rdma_conn_t *conn2;
-            debugf("[RDMA] Connecting to %s:%d (reply channel)\n", hosts[i], port2);
             retry = 0;
             while (retry < 60) {
                 if (create_connection(hosts[i], port2, NULL, &conn2, false) == 0) {
@@ -616,20 +550,16 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
                 return -1;
             }
             g_ctx.reply_for_recv_conns[i] = conn2;
-            debugf("[RDMA Router] Connected reply channel to peer %d\n", i);
             
-            debugf("[RDMA Router] All 4 connections established with peer %d\n", i);
         }
     }
     
-    // 清理 listeners
     for (int i = 0; i < total_nodes; i++) {
         free(listeners[i]);
     }
     free(listeners);
     
 start_workers:
-    // 启动接收线程
     for (int i = 0; i < total_nodes; i++) {
         if (i == local_id) continue;
 
@@ -646,13 +576,9 @@ start_workers:
         }
     }
     
-    debugf("[RDMA Router] Initialization complete\n");
     return 0;
 }
 
-// ============ 创建连接 ============
-
-// 修改函数签名，服务器端传入 cm_id
 static int create_connection(const char *host, int port, struct rdma_cm_id *server_cm_id, rdma_conn_t **out_conn, bool event_receive)
 {
     rdma_conn_t *conn = calloc(1, sizeof(rdma_conn_t));
@@ -660,16 +586,11 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
     pthread_mutex_init(&conn->send_lock, NULL);
     pthread_mutex_init(&conn->recv_lock, NULL);
     pthread_mutex_init(&conn->response_lock, NULL);
-    conn->send_free_mask = 1;
     conn->next_seq = 1;
-    conn->response_queue = NULL;
     
     if (server_cm_id) {
-        // ========== 服务器端：使用传入的 cm_id ==========
-        debugf("[RDMA] Creating server connection\n");
         conn->cm_id = server_cm_id;
         
-        // 从 cm_id 的 verbs 创建资源
         conn->pd = ibv_alloc_pd(conn->cm_id->verbs);
         if (event_receive && g_ctx.recv_cq_events) {
             conn->cq_channel = ibv_create_comp_channel(conn->cm_id->verbs);
@@ -693,28 +614,20 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
                                      NULL, NULL, 0);
         }
         qatomic_set(&conn->cq_wait_enabled, conn->cq_channel != NULL);
-        if (event_receive) {
-            fprintf(stderr, "[RDMA] receive CQ mode: %s\n",
-                    qatomic_read(&conn->cq_wait_enabled) ? "events" : "poll");
-        }
         
     } else {
-        // ========== 客户端：创建新的 cm_id 并连接 ==========
-        debugf("[RDMA] Creating client connection to %s:%d\n", host, port);
         
         struct rdma_event_channel *cm_channel = rdma_create_event_channel();
         struct rdma_cm_id *cm_id;
         rdma_create_id(cm_channel, &cm_id, NULL, RDMA_PS_TCP);
         conn->cm_id = cm_id;
         
-        // Resolve address
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = inet_addr(host);
         addr.sin_port = htons(port);
         
-        debugf("[RDMA] Resolving address %s:%d\n", host, port);
         rdma_resolve_addr(cm_id, NULL, (struct sockaddr*)&addr, 2000);
         
         struct rdma_cm_event *event;
@@ -726,7 +639,6 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
         }
         rdma_ack_cm_event(event);
         
-        debugf("[RDMA] Resolving route\n");
         rdma_resolve_route(cm_id, 2000);
         rdma_get_cm_event(cm_channel, &event);
         if (event->event != RDMA_CM_EVENT_ROUTE_RESOLVED) {
@@ -736,14 +648,10 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
         }
         rdma_ack_cm_event(event);
         
-        // Create PD, CQ
-        debugf("[RDMA] Creating resources\n");
         conn->pd = ibv_alloc_pd(cm_id->verbs);
         conn->cq = ibv_create_cq(cm_id->verbs, 2 * RDMA_BUFFER_COUNT, NULL, NULL, 0);
     }
     
-    // ========== 公共部分：分配 buffers ==========
-    debugf("[RDMA] Allocating buffers\n");
     for (int i = 0; i < RDMA_BUFFER_COUNT; i++) {
         conn->send_bufs[i] = malloc(RDMA_BUFFER_SIZE);
         conn->send_mrs[i] = ibv_reg_mr(conn->pd, conn->send_bufs[i], RDMA_BUFFER_SIZE,
@@ -753,10 +661,8 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
         conn->recv_mrs[i] = ibv_reg_mr(conn->pd, conn->recv_bufs[i], RDMA_BUFFER_SIZE,
                                         IBV_ACCESS_LOCAL_WRITE);
     }
-    debugf("[RDMA] Buffers allocated\n");
     
     if (!server_cm_id) {
-        // ========== 客户端：创建 QP 并连接 ==========
         struct ibv_qp_init_attr qp_attr;
         memset(&qp_attr, 0, sizeof(qp_attr));
         qp_attr.send_cq = conn->cq;
@@ -770,11 +676,8 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
         rdma_create_qp(conn->cm_id, conn->pd, &qp_attr);
         conn->qp = conn->cm_id->qp;
         
-        // Post recvs
         post_all_recvs(conn);
         
-        // Connect
-        debugf("[RDMA] Connecting to %s:%d\n", host, port);
         struct rdma_conn_param cm_params;
         memset(&cm_params, 0, sizeof(cm_params));
             cm_params.responder_resources = 1;
@@ -789,16 +692,11 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
             return -1;
         }
         rdma_ack_cm_event(event);
-        debugf("[RDMA] Connected successfully\n");
     }
-    // 服务器端的 QP 创建和 accept 在外面做
     
     *out_conn = conn;
     return 0;
 }
-
-
-// ============ 发送/接收 ============
 
 static int post_all_recvs(rdma_conn_t *conn)
 {
@@ -894,14 +792,12 @@ static int rdma_send_msg(rdma_conn_t *conn, rdma_msg_header_t *hdr, const void *
         pthread_mutex_unlock(&conn->send_lock);
         return ret < 0 ? ret : (int)(sizeof(*hdr) + hdr->data_len);
     }
-    // Copy message
     void *buf = conn->send_bufs[buf_idx];
     memcpy(buf, hdr, sizeof(*hdr));
     if (data && hdr->data_len > 0) {
         memcpy(buf + sizeof(*hdr), data, hdr->data_len);
     }
     
-    // Post send
     struct ibv_sge sge;
     sge.addr = (uint64_t)buf;
     sge.length = sizeof(*hdr) + hdr->data_len;
@@ -917,13 +813,11 @@ static int rdma_send_msg(rdma_conn_t *conn, rdma_msg_header_t *hdr, const void *
     
     if (ibv_post_send(conn->qp, &wr, &bad_wr)) {
         conn->failed = true;
-        conn->send_free_mask |= (1 << buf_idx);
         pthread_mutex_unlock(&conn->send_lock);
         fprintf(stderr, "[RDMA] post_send failed\n");
         return -1;
     }
     
-    // Wait for completion
     struct ibv_wc wc;
     if (rdma_wait_completion(conn, &wc) < 0 || wc.wr_id != buf_idx) {
         conn->failed = true;
@@ -931,7 +825,6 @@ static int rdma_send_msg(rdma_conn_t *conn, rdma_msg_header_t *hdr, const void *
         return -1;
     }
     
-    conn->send_free_mask |= (1 << buf_idx);
     pthread_mutex_unlock(&conn->send_lock);
     
     return sge.length;
@@ -958,8 +851,6 @@ static int rdma_wait_completion(rdma_conn_t *conn, struct ibv_wc *wc)
     }
     return -ETIMEDOUT;
 }
-
-// ============ 接收线程 ============
 
 /*
  * Keep normal requests FIFO per peer, but never block control reception on
@@ -998,7 +889,6 @@ static void *request_worker_func(void *arg)
     rcu_unregister_thread();
     return NULL;
 }
-
 
 /*
  * One consumer owns each request receive CQ. Arm before draining, then wait
@@ -1090,7 +980,6 @@ static void* recv_thread_func(void *arg)
                       gvm_transport_tcp ? "gvm-tcp-rx" : "gvm-rdma-rx");
     
     rdma_conn_t *conn = g_ctx.recv_conns[peer_id];
-    debugf("[RDMA Router] Recv thread started for peer %d\n", peer_id);
     
     while (qatomic_read(&g_ctx.running)) {
         struct ibv_wc wc;
@@ -1136,11 +1025,8 @@ static void* recv_thread_func(void *arg)
                 break;
             }
             void *data = buf + sizeof(*hdr);
-            
-            debugf("[RDMA Router] Received request from peer %d: type=%d, len=%d, seq=%lu\n",
-                   peer_id, hdr->msg_type, hdr->data_len, hdr->sequence);
-            
-            // 🔑 关键修改：先复制消息到临时缓冲区
+
+            /* Copy before reposting the buffer to the NIC. */
             rdma_msg_header_t hdr_copy = *hdr;
             void *data_copy = NULL;
             if (hdr->data_len > 0) {
@@ -1149,7 +1035,6 @@ static void* recv_thread_func(void *arg)
             }
             
             if (!gvm_transport_tcp) {
-            // 🔑 立即 re-post recv（在处理消息之前！）
             struct ibv_sge sge;
             sge.addr = (uint64_t)buf;
             sge.length = RDMA_BUFFER_SIZE;
@@ -1166,8 +1051,6 @@ static void* recv_thread_func(void *arg)
             }
             
             }
-            // 🔑 现在可以慢慢处理消息了（使用副本）
-            debugf("[RDMA Router] Handling message from peer %d\n", peer_id);
             if (g_control_handler &&
                 g_control_handler(peer_id, &hdr_copy, data_copy)) {
                 free(data_copy);
@@ -1200,10 +1083,6 @@ static void* recv_thread_func(void *arg)
     
     return NULL;
 }
-
-
-// ============ API 实现 ============
-
 
 static uint64_t rdma_monotonic_ms(void)
 {
@@ -1346,7 +1225,7 @@ int rdma_router_notify(int target_id, uint16_t type, const void *data,
 int rdma_router_send_response(int peer_id, uint16_t msg_type, uint64_t sequence,
                                const void *data, size_t len)
 {
-    rdma_conn_t *conn = g_ctx.reply_for_recv_conns[peer_id];  // 专用回复通道
+    rdma_conn_t *conn = g_ctx.reply_for_recv_conns[peer_id];
     if (!conn) return -1;
     
     rdma_msg_header_t hdr;
@@ -1437,7 +1316,6 @@ void rdma_router_cleanup(void)
     // TODO: cleanup connections, buffers, etc.
 }
 
-// 设置消息处理回调
 void rdma_router_set_handler(msg_handler_t handler)
 {
     g_msg_handler = handler;

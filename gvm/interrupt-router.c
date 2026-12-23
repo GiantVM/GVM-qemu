@@ -23,23 +23,13 @@
 #include "sysemu/kvm.h"
 #include "qemu/main-loop.h"
 
-// #define RDMA_DEBUG
-
-
-#ifdef RDMA_DEBUG
-#define debugf(...) printf(__VA_ARGS__)
-#else
-#define debugf(...) do {} while(0)
-#endif
-
 #define ROUTER_BUFFER_SIZE 4096
 #define CPU_INDEX_ANY -1
 
-/* 消息类型定义 */
 enum forward_type {
     PIO = 1,
     MMIO,
-    /* Preserve wire IDs formerly used by the userspace LAPIC. */
+    /* Keep the split-irqchip and shared-memory fallback wire IDs. */
     SIPI = 5,
     X2APIC,
     APIC_BASE,
@@ -58,7 +48,6 @@ enum forward_type {
     DDEV_DIRECTORY_ACK,
     GVM_PRIVATE_IO_READY,
 };
-
 
 typedef struct DDevDirectoryRequest {
     uint32_t offset, size;
@@ -208,8 +197,6 @@ QemuMutex io_forwarding_mutex;
 static uint32_t router_hosts_num = 0;
 static char **router_hosts = NULL;
 
-/* ============ 辅助函数 ============ */
-
 int parse_cluster_iplist(const char *cluster_iplist)
 {
     int ret = 0, ip_num = 0, i;
@@ -267,8 +254,6 @@ static void kvm_handle_remote_io(uint16_t port, MemTxAttrs attrs, void *data,
     }
 }
 
-/* ============ 消息处理回调 ============ */
-
 /* Legacy userspace MSI routing accepts physical xAPIC destinations. */
 static int msi_owner(MachineState *ms, MSIMessage msg)
 {
@@ -285,7 +270,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
     uint8_t *ptr = data;
     int cpu_index;
     
-    /* 解析 CPU index（所有消息都有） */
     if (hdr->data_len < sizeof(int32_t)) {
         error_report("Message too short");
         return -1;
@@ -297,9 +281,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
     if (cpu_index != CPU_INDEX_ANY) {
         current_cpu = qemu_get_cpu(cpu_index);
     }
-    debugf("[RDMA Router] Handling message from peer %d: type=%d, len=%d, seq=%lu, cpu_index=%d\n",
-           peer_id, hdr->msg_type, hdr->data_len, hdr->sequence, cpu_index);
-    /* 处理消息 */
     switch (hdr->msg_type) {
     case DDEV_PCI: {
         DDevPCIRequest request;
@@ -359,7 +340,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         break;
     }
     case PIO: {
-        /* 解析 PIO 数据 */
         uint16_t port = *(uint16_t*)ptr;
         ptr += sizeof(uint16_t);
         MemTxAttrs attrs = *(MemTxAttrs*)ptr;
@@ -372,7 +352,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         ptr += sizeof(uint32_t);
         void *pio_data = ptr;
         
-        /* 执行 PIO */
         kvm_handle_remote_io(port, attrs, pio_data, direction, size, count);
         
         /* A synchronous CONFIG_ADDRESS write also requests a reply. */
@@ -384,7 +363,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
     }
     
     case MMIO: {
-        /* 解析 MMIO 数据 */
         hwaddr addr = *(hwaddr*)ptr;
         ptr += sizeof(hwaddr);
         MemTxAttrs attrs = *(MemTxAttrs*)ptr;
@@ -395,13 +373,11 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         ptr += sizeof(bool);
         void *mmio_data = ptr;
 
-        /* 执行 MMIO */
         if (!ddev_pci_handle_mmio(addr, attrs, mmio_data, len, is_write)) {
             address_space_rw(&address_space_memory, addr, attrs,
                              mmio_data, len, is_write);
         }
         
-        /* 如果是读操作，需要回复 */
         if (!is_write && hdr->flags == 0) {
             rdma_router_send_response(peer_id, MMIO, hdr->sequence, 
                                       mmio_data, len);
@@ -463,7 +439,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
     }
     
     case KVMCLOCK: {
-        /* 获取 KVM 时钟并回复 */
         uint64_t kvmclock = kvmclock_getclock();
         rdma_router_send_response(peer_id, KVMCLOCK, hdr->sequence, 
                                   &kvmclock, sizeof(kvmclock));
@@ -471,7 +446,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
     }
     
     case INI_ROUTER: {
-        /* 解析路由表 */
         uint32_t nr = *(uint32_t*)ptr;
         ptr += sizeof(uint32_t);
         uint32_t flags = *(uint32_t*)ptr;
@@ -543,8 +517,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
     return 0;
 }
 
-/* ============ 启动/关闭 ============ */
-
 static bool router_get_recv_cq_events(Object *obj, Error **errp)
 {
     return rdma_router_get_recv_cq_events();
@@ -594,7 +566,6 @@ void start_io_router(void)
     qemu_mutex_init(&io_forwarding_mutex);
     
     if (ms->local_cpus == ms->smp.cpus) {
-        printf("Single QEMU instance, router not needed\n");
         return;
     }
     
@@ -602,16 +573,10 @@ void start_io_router(void)
         error_report("Invalid number of cluster iplist");
         exit(1);
     }
-    
-    printf("Starting %s router for QEMU %d (total: %d)\n",
-           gvm_transport_method(),
-           gvm_node_id(ms), ms->qemu_nums);
-    
-    /* 设置消息处理回调 */
+
     rdma_router_set_handler(handle_incoming_message);
     rdma_router_set_control_handler(handle_directory_control);
     
-    /* 初始化 RDMA 路由器 */
     int ret = rdma_router_init(gvm_node_id(ms),
                                ms->qemu_nums,
                                router_hosts,
@@ -631,7 +596,6 @@ void start_io_router(void)
                         NULL, NULL);
     gvm_private_io_start(gvm_node_id(ms),
                          ms->qemu_nums, router_hosts);
-    printf("GVM %s router started successfully\n", gvm_transport_method());
 }
 
 void disconnect_io_router(void)
@@ -651,8 +615,6 @@ void disconnect_io_router(void)
     g_free(router_hosts);
 }
 
-/* ============ 消息转发函数 ============ */
-
 void pio_forwarding(uint16_t port, MemTxAttrs attrs, void *data, int direction,
                     int size, uint32_t count, bool broadcast)
 {
@@ -660,7 +622,6 @@ void pio_forwarding(uint16_t port, MemTxAttrs attrs, void *data, int direction,
     
     MachineState *ms = MACHINE(qdev_get_machine());
     
-    /* 准备消息数据：cpu_index + PIO 数据 */
     size_t data_size = sizeof(int32_t) + sizeof(uint16_t) + sizeof(MemTxAttrs) + 
                        sizeof(int) * 2 + sizeof(uint32_t) + (count * size);
     uint8_t *msg_data = g_malloc(data_size);
@@ -679,17 +640,13 @@ void pio_forwarding(uint16_t port, MemTxAttrs attrs, void *data, int direction,
     *(uint32_t*)ptr = count;
     ptr += sizeof(uint32_t);
     memcpy(ptr, data, count * size);
-    debugf("[RDMA Router] PIO forwarding: port=0x%04x, direction=%s, size=%d, count=%u, broadcast=%d\n",
-           port, direction == KVM_EXIT_IO_IN ? "IN" : "OUT", size, count, broadcast);
     if (broadcast) {
-        /* 广播到所有其他 QEMU 实例 */
         for (int i = 0; i < ms->qemu_nums; i++) {
             if (i == gvm_node_id(ms)) {
                 continue;
             }
             
             if (direction == KVM_EXIT_IO_IN) {
-                /* 需要响应 */
                 size_t resp_len;
                 rdma_router_send_request(i, PIO, msg_data, data_size, 
                                         data, &resp_len);
@@ -706,13 +663,11 @@ void pio_forwarding(uint16_t port, MemTxAttrs attrs, void *data, int direction,
                     exit(EXIT_FAILURE);
                 }
             } else {
-                /* 不需要响应 */
                 rdma_router_send_request(i, PIO, msg_data, data_size, 
                                         NULL, NULL);
             }
         }
     } else {
-        /* 单播到 BSP (QEMU 0) */
         if (direction == KVM_EXIT_IO_IN) {
             size_t resp_len;
             rdma_router_send_request(0, PIO, msg_data, data_size, 
@@ -738,8 +693,6 @@ void mmio_forwarding(hwaddr addr, MemTxAttrs attrs, uint8_t *data,
     int32_t cpu_index;
 
     qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] MMIO forwarding: addr=0x%llx, len=%d, is_write=%d\n",
-           (unsigned long long)addr, len, is_write);
 
     /* KVM MMIO is at most 8 bytes. The synchronous send consumes this
      * payload before returning; retain the heap fallback for larger callers. */
@@ -780,7 +733,6 @@ void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2,uint32_t dest
     qemu_mutex_lock(&io_forwarding_mutex);
     MachineState *ms = MACHINE(qdev_get_machine());
     
-    /* 准备消息数据 */
     size_t data_size = sizeof(int32_t) + sizeof(uint32_t) * 3;
     uint8_t *msg_data = g_malloc(data_size);
     
@@ -792,7 +744,6 @@ void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2,uint32_t dest
     *(uint32_t*)ptr = val2;
     ptr += sizeof(uint32_t);
     *(uint32_t*)ptr = dest_id;
-    /* 发送到所有其他 QEMU 实例（除了目标 CPU 所在的） */
     for (int i = 0; i < ms->qemu_nums; i++) {
         /* The wire ID is an APIC ID and may have topology holes. */
         if (i == gvm_node_id(ms)) {
@@ -802,8 +753,7 @@ void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2,uint32_t dest
         {   
             rdma_router_send_request(i, SIPI, msg_data, data_size, NULL, NULL);
         }
-        
-    
+
     }
     g_free(msg_data);
     qemu_mutex_unlock(&io_forwarding_mutex);
@@ -812,20 +762,16 @@ void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2,uint32_t dest
 void x2apic_forwarding(int cpu_index, __u64 data)
 {
     qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] x2APIC forwarding: cpu_index=%d, data=0x%016llx\n",
-           cpu_index, (unsigned long long)data);
     MachineState *ms = MACHINE(qdev_get_machine());
     
-    /* 准备消息数据 */
     size_t data_size = sizeof(int32_t) + sizeof(__u64);
     uint8_t *msg_data = g_malloc(data_size);
     
     uint8_t *ptr = msg_data;
     *(int32_t*)ptr = cpu_index;
     ptr += sizeof(int32_t);
-    *(__u64*)ptr = data;  // 使用 __u64
+    *(__u64*)ptr = data;
     
-    /* 发送到所有其他 QEMU 实例 */
     for (int i = 0; i < ms->qemu_nums; i++) {
         /* The wire ID is an APIC ID and may have topology holes. */
         if (i == gvm_node_id(ms)) {
@@ -838,14 +784,11 @@ void x2apic_forwarding(int cpu_index, __u64 data)
     qemu_mutex_unlock(&io_forwarding_mutex);
 }
 
-void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data)  // 不是 uint64_t
+void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data)
 {
     qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] APIC_BASE forwarding: cpu_index=%d, host=%d, index=%u, data=0x%016llx\n",
-           cpu_index, host, index, (unsigned long long)data);
     MachineState *ms = MACHINE(qdev_get_machine());
     
-    /* 准备消息数据 */
     size_t data_size = sizeof(int32_t) + sizeof(int) + sizeof(uint32_t) + sizeof(__u64);
     uint8_t *msg_data = g_malloc(data_size);
     
@@ -856,9 +799,8 @@ void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data) 
     ptr += sizeof(int);
     *(uint32_t*)ptr = index;
     ptr += sizeof(uint32_t);
-    *(__u64*)ptr = data;  // 使用 __u64
+    *(__u64*)ptr = data;
     
-    /* 发送到所有其他 QEMU 实例 */
     for (int i = 0; i < ms->qemu_nums; i++) {
         /* The wire ID is an APIC ID and may have topology holes. */
         if (i == gvm_node_id(ms)) {
@@ -874,11 +816,8 @@ void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data) 
 void ioapic_irq_forwarding(int irq, int level)
 {
     qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] IOAPIC IRQ forwarding: irq=%d, level=%d\n",
-           irq, level);
     MachineState *ms = MACHINE(qdev_get_machine());
     
-    /* 准备消息数据 */
     size_t data_size = sizeof(int32_t) + sizeof(int) * 2;
     uint8_t *msg_data = g_malloc(data_size);
     
@@ -889,7 +828,6 @@ void ioapic_irq_forwarding(int irq, int level)
     ptr += sizeof(int);
     *(int*)ptr = level;
     
-    /* 发送到所有其他 QEMU 实例（除了 QEMU 0） */
     for (int i = 1; i < ms->qemu_nums; i++) {
         rdma_router_send_request(i, IOAPIC_INI, msg_data, data_size, NULL, NULL);
     }
@@ -901,11 +839,8 @@ void ioapic_irq_forwarding(int irq, int level)
 void ioapic_router_forwarding(struct kvm_irq_routing *routing)
 {
     qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] IOAPIC router forwarding: nr=%u, flags=0x%08x\n",
-           routing->nr, routing->flags);
     MachineState *ms = MACHINE(qdev_get_machine());
     
-    /* 计算消息大小 */
     size_t data_size = sizeof(int32_t) + sizeof(uint32_t) * 2;
     for (uint32_t i = 0; i < routing->nr; i++) {
         data_size += sizeof(uint32_t) * 4;
@@ -919,7 +854,6 @@ void ioapic_router_forwarding(struct kvm_irq_routing *routing)
         }
     }
     
-    /* 准备消息数据 */
     uint8_t *msg_data = g_malloc(data_size);
     uint8_t *ptr = msg_data;
     
@@ -962,7 +896,6 @@ void ioapic_router_forwarding(struct kvm_irq_routing *routing)
         }
     }
     
-    /* 发送到所有其他 QEMU 实例（除了 QEMU 0） */
     for (int i = 1; i < ms->qemu_nums; i++) {
         rdma_router_send_request(i, INI_ROUTER, msg_data, data_size, 
                                 NULL, NULL);
@@ -975,9 +908,6 @@ void ioapic_router_forwarding(struct kvm_irq_routing *routing)
 void eoi_forwarding(int isrv)
 {
     qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] EOI forwarding: isrv=%d\n",
-           isrv);
-    /* 准备消息数据 */
     size_t data_size = sizeof(int32_t) + sizeof(int);
     uint8_t *msg_data = g_malloc(data_size);
     
@@ -995,8 +925,6 @@ void eoi_forwarding(int isrv)
 void kvmclock_fetching(uint64_t *kvmclock)
 {
     qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] KVM clock fetching\n");
-    /* 准备消息数据（只有 cpu_index） */
     size_t data_size = sizeof(int32_t);
     uint8_t *msg_data = g_malloc(data_size);
     
@@ -1015,16 +943,13 @@ void shutdown_forwarding(void)
 {
     qatomic_set(&gvm_transport_stopping, true);
     qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] Shutdown forwarding\n");
     MachineState *ms = MACHINE(qdev_get_machine());
     
-    /* 准备消息数据 */
     size_t data_size = sizeof(int32_t);
     uint8_t *msg_data = g_malloc(data_size);
     
     *(int32_t*)msg_data = CPU_INDEX_ANY;
     
-    /* 广播到所有其他 QEMU 实例 */
     for (int i = 0; i < ms->qemu_nums; i++) {
         if (i == gvm_node_id(ms)) {
             continue;
@@ -1039,16 +964,13 @@ void shutdown_forwarding(void)
 void reset_forwarding(void)
 {
     qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] Reset forwarding\n");
     MachineState *ms = MACHINE(qdev_get_machine());
     
-    /* 准备消息数据 */
     size_t data_size = sizeof(int32_t);
     uint8_t *msg_data = g_malloc(data_size);
     
     *(int32_t*)msg_data = CPU_INDEX_ANY;
     
-    /* 广播到所有其他 QEMU 实例 */
     for (int i = 0; i < ms->qemu_nums; i++) {
         if (i == gvm_node_id(ms)) {
             continue;
@@ -1060,30 +982,6 @@ void reset_forwarding(void)
     qemu_mutex_unlock(&io_forwarding_mutex);
 }
 
-void exit_forwarding(void)
-{
-    qatomic_set(&gvm_transport_stopping, true);
-    qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] Exit forwarding\n");
-    MachineState *ms = MACHINE(qdev_get_machine());
-    
-    /* 准备消息数据 */
-    size_t data_size = sizeof(int32_t);
-    uint8_t *msg_data = g_malloc(data_size);
-    
-    *(int32_t*)msg_data = CPU_INDEX_ANY;
-    
-    /* 广播到所有其他 QEMU 实例 */
-    for (int i = 0; i < ms->qemu_nums; i++) {
-        if (i == gvm_node_id(ms)) {
-            continue;
-        }
-        rdma_router_send_request(i, EXIT, msg_data, data_size, NULL, NULL);
-    }
-    
-    g_free(msg_data);
-    qemu_mutex_unlock(&io_forwarding_mutex);
-}
 /* Separate request and response QPs allow the peer handler to progress.
  * Drop the BQL before waiting for any owner to acquire its BQL.
  */

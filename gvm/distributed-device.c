@@ -1289,11 +1289,6 @@ void ddev_pci_bootstrap(void)
                     (QEMU_PCI_CAP_EXPRESS | QEMU_PCI_CAP_MULTIFUNCTION);
                 pci_realize_and_unref(dev, bus, &error_fatal);
             }
-            fprintf(stderr, "Distributed device PCI directory node=%u bus=%s devfn=%02x "
-                    "owner=%u numa=%d vendor=%04x device=%04x generation=%u\n",
-                    local_node, d->bus_name, d->bdf & 0xff, owner, d->numa_node,
-                    pci_get_word(d->config + PCI_VENDOR_ID),
-                    pci_get_word(d->config + PCI_DEVICE_ID), d->generation);
         }
     }
 }

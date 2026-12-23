@@ -57,10 +57,6 @@ void x2apic_forwarding(int cpu_index, __u64 data)
 {
 }
 
-void exit_forwarding(void)
-{
-}
-
 void gvm_private_io_complete(const VirtQueueElement *elem, unsigned accessed)
 {
 }

@@ -158,12 +158,6 @@ static int mux_proc_byte(Chardev *chr, MuxChardev *d, int ch)
             {
                  const char *term =  "QEMU: Terminated\n\r";
                  qemu_chr_write_all(chr, (uint8_t *)term, strlen(term));
-                //  Need to do: add force exit
-                //  MachineState *ms = MACHINE(qdev_get_machine());
-                //  if (ms->smp.cpus != ms->local_cpus) {
-                //     exit_forwarding();
-                //     disconnect_io_router();
-                //  } 
                  qmp_quit(NULL);
                  break;
             }

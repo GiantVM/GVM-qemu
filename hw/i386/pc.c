@@ -860,8 +860,6 @@ void pc_memory_init(PCMachineState *pcms,
             gvm_irq_start(node);
         }
         gvm_tsc_start(node, cpu->env.tsc_khz);
-        printf("start kvm dsm server, total memory size: %lu\n",
-                machine->ram_size);
     }
 
 #endif

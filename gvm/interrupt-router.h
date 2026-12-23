@@ -12,7 +12,6 @@ extern QemuMutex io_forwarding_mutex;
 int parse_cluster_iplist(const char *cluster_iplist);
 char **get_cluster_iplist(uint32_t *len);
 
-
 void start_io_router(void);
 int gvm_private_io_listeners_ready(unsigned local, unsigned nodes);
 
@@ -26,7 +25,6 @@ void ioapic_router_forwarding(struct kvm_irq_routing *routing);
 void eoi_forwarding(int isrv);
 void shutdown_forwarding(void);
 void reset_forwarding(void);
-void exit_forwarding(void);
 void kvmclock_fetching(uint64_t *kvmclock);
 
 void disconnect_io_router(void);

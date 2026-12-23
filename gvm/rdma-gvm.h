@@ -11,7 +11,6 @@
 #define RDMA_BUFFER_SIZE 4096
 #define RDMA_CQ_SIZE 2048
 
-// 消息头
 typedef struct {
     uint16_t msg_type;
     uint16_t flags;
@@ -21,10 +20,8 @@ typedef struct {
 
 #define MAX_MSG_DATA_SIZE (RDMA_BUFFER_SIZE - sizeof(rdma_msg_header_t))
 
-// 初始化路由器
 int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port);
 
-// 发送请求并等待响应
 int rdma_router_send_request(int target_id, uint16_t msg_type, 
                               const void *req_data, size_t req_len,
                               void *resp_data, size_t *resp_len);
@@ -39,14 +36,11 @@ int rdma_router_call(int target_id, uint16_t msg_type,
 int rdma_router_notify(int target_id, uint16_t type, const void *data,
                        size_t len);
 
-// 发送响应
 int rdma_router_send_response(int peer_id, uint16_t msg_type, uint64_t sequence,
                                const void *data, size_t len);
 
-// 消息处理回调类型
 typedef int (*msg_handler_t)(int peer_id, rdma_msg_header_t *hdr, void *data);
 
-// 设置消息处理回调
 void rdma_router_set_handler(msg_handler_t handler);
 /* Return 1 for a consumed control message. Must not acquire the BQL or RPC. */
 void rdma_router_set_control_handler(msg_handler_t handler);
@@ -59,7 +53,6 @@ int rdma_router_set_recv_cq_events(bool enabled);
 uint64_t rdma_router_get_rpc_spin_ns(void);
 int rdma_router_set_rpc_spin_ns(uint64_t budget);
 
-// 清理
 void rdma_router_cleanup(void);
 
 #endif

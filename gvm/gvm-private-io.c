@@ -14,7 +14,6 @@
 #include "qemu/memalign.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
-#include "qapi/visitor.h"
 #include "hw/boards.h"
 #include "hw/virtio/virtio.h"
 #include "sysemu/hostmem.h"
@@ -98,7 +97,6 @@ static struct {
     unsigned mode; /* 0: copies, 1: registered pool, 2: DSM-authorized direct */
     uint8_t *pool;
     unsigned long *pool_used;
-    uint64_t send_zcopy_bytes, direct_bytes, lease_bytes, lease_calls;
     int local, nodes;
     MemoryRegion *ram[IO_NODES];
     IOConnection *out[IO_NODES], *in[IO_NODES];
@@ -106,7 +104,6 @@ static struct {
     pthread_mutex_t maps_lock;
     GHashTable *maps;
     size_t allocated;
-    uint64_t calls, read_bytes, write_bytes, remote_maps, local_maps;
     Error *migration_blocker;
 } io;
 
@@ -369,7 +366,6 @@ static int io_guest_copy(uint64_t offset, void *data, size_t length, bool write)
     return 0;
 }
 
-
 /* A DMA lease pins DSM ownership, separately from the MR's physical-page
  * lifetime pin. No DSM mutex is held while waiting for a network completion.
  * Fixed RAM topology, no migration, and cooperative trusted peers are required.
@@ -429,10 +425,6 @@ static void io_lease_pin(IOConnection *c, bool unpin)
         if (ret < 0) {
             errno = -ret;
             io_fatal(unpin ? "release guest DMA lease" : "acquire guest DMA lease");
-        }
-        if (!unpin) {
-            qatomic_add(&io.lease_bytes, length);
-            qatomic_inc(&io.lease_calls);
         }
     }
 }
@@ -571,7 +563,6 @@ static void *io_service(void *opaque)
             smp_mb();
             io_lease_pin(c, true);
             c->lease_count = 0;
-            qatomic_add(&io.direct_bytes, req.length);
             break;
         case IO_ECHO:
             *(IORemote *)(c->tx + sizeof(IOHeader)) = (IORemote) {
@@ -655,16 +646,8 @@ static void io_call(int peer, unsigned operation, uint64_t offset,
     if (result_data) {
         memcpy(buffer, c->rx + IO_HEADER, length);
     }
-    qatomic_inc(&io.calls);
-    if (operation == IO_READ) {
-        qatomic_add(&io.read_bytes, length);
-    } else if (operation == IO_WRITE) {
-        qatomic_add(&io.write_bytes, length);
-    }
     pthread_mutex_unlock(&c->lock);
 }
-
-
 
 /* Unsignaled data WRs precede a signaled SEND on the same RC QP. The SEND
  * completion retires the entire chain; the peer processes it only after
@@ -702,9 +685,7 @@ static void io_post_pool_write(IOConnection *c, IOMapping **maps,
     if (ibv_post_send(c->id->qp, wr, &bad)) {
         io_fatal("post private pool data");
     }
-    qatomic_add(&io.send_zcopy_bytes, offset);
 }
-
 
 static void io_control(IOConnection *c)
 {
@@ -732,7 +713,6 @@ static void io_control(IOConnection *c)
         resp->status) {
         io_fatal("guest DMA control response");
     }
-    qatomic_inc(&io.calls);
 }
 
 /* Called under the per-peer lock, after the disk has completed. The short
@@ -761,7 +741,6 @@ static void io_direct_write(IOConnection *c, IOMapping **maps,
     for (unsigned i = 0; i < count; i++) {
         maps[i]->published = true;
     }
-    qatomic_add(&io.write_bytes, length);
 }
 
 /* Default mode packs data into the registered SEND buffer. Pool mode
@@ -830,12 +809,6 @@ static void io_callv(int peer, bool write, IOMapping **maps,
         }
         offset += lengths[i];
     }
-    qatomic_inc(&io.calls);
-    if (write) {
-        qatomic_add(&io.write_bytes, length);
-    } else {
-        qatomic_add(&io.read_bytes, length);
-    }
     pthread_mutex_unlock(&c->lock);
 }
 
@@ -896,23 +869,6 @@ static bool io_get_enabled(Object *obj, Error **errp)
 {
     return qatomic_read(&io.enabled);
 }
-
-static void io_get_stats(Object *obj, Visitor *v, const char *name,
-                         void *opaque, Error **errp)
-{
-    g_autofree char *stats = g_strdup_printf(
-        "method=%s calls=%" PRIu64 " read_bytes=%" PRIu64 " write_bytes=%" PRIu64
-        " remote_maps=%" PRIu64 " local_maps=%" PRIu64
-        " mode=%u send_zcopy_bytes=%" PRIu64
-        " direct_bytes=%" PRIu64 " lease_bytes=%" PRIu64 " lease_calls=%" PRIu64,
-        gvm_transport_method(), qatomic_read(&io.calls), qatomic_read(&io.read_bytes),
-        qatomic_read(&io.write_bytes), qatomic_read(&io.remote_maps),
-        qatomic_read(&io.local_maps), io.mode, qatomic_read(&io.send_zcopy_bytes),
-        qatomic_read(&io.direct_bytes), qatomic_read(&io.lease_bytes),
-        qatomic_read(&io.lease_calls));
-    visit_type_str(v, name, &stats, errp);
-}
-
 
 static IOConnection *io_tcp_connection(int fd, int peer, bool outgoing)
 {
@@ -1084,12 +1040,9 @@ echo_test:
     }
     object_property_add_bool(OBJECT(ms), "gvm-private-io",
                              io_get_enabled, NULL);
-    object_property_add(OBJECT(ms), "gvm-private-io-stats", "str",
-                        io_get_stats, NULL, NULL, NULL);
     io.initialized = true;
     qatomic_set(&io.enabled, true);
-    error_report("GVM private I/O: node %d, method=%s pool echo PASS (2 MiB)",
-                 local, gvm_transport_method());
+
 }
 
 void gvm_private_io_stop(void)
@@ -1126,7 +1079,6 @@ bool gvm_private_io_map(AddressSpace *as, hwaddr addr, hwaddr *len,
         }
     }
     if (peer == io.nodes || peer == io.local) {
-        qatomic_inc(&io.local_maps);
         return false;
     }
     length = MIN(length, IO_BYTES);
@@ -1171,7 +1123,6 @@ bool gvm_private_io_map(AddressSpace *as, hwaddr addr, hwaddr *len,
     pthread_mutex_lock(&io.maps_lock);
     g_hash_table_insert(io.maps, m->buffer, m);
     pthread_mutex_unlock(&io.maps_lock);
-    qatomic_inc(&io.remote_maps);
     *buffer = m->buffer;
     *len = length;
     return true;

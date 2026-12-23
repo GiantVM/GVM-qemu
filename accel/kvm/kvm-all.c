@@ -1960,12 +1960,10 @@ void kvm_irqchip_commit_routes(KVMState *s)
     int ret;
 
     if (kvm_gsi_direct_mapping()) {
-        printf("kvm_irqchip_commit_routes: direct mapping\n");
         return;
     }
 
     if (!kvm_gsi_routing_enabled()) {
-        printf("kvm_irqchip_commit_routes: routing not enabled\n");
         return;
     }
 
@@ -2363,7 +2361,6 @@ static void kvm_irqchip_create(KVMState *s)
 {
     // dump_stack();
     int ret;
-    printf("kvm_irqchip_create\n");
 
     assert(s->kernel_irqchip_split != ON_OFF_AUTO_AUTO);
     if (kvm_check_extension(s, KVM_CAP_IRQCHIP)) {
@@ -2905,13 +2902,11 @@ static void do_kvm_cpu_synchronize_state(CPUState *cpu, run_on_cpu_data arg)
             vm_stop(RUN_STATE_INTERNAL_ERROR);
         }
         cpu->vcpu_dirty = true;
-        // printf("syn_state kvm_arch_get_registers index %d dirty %d\n", cpu->cpu_index, cpu->vcpu_dirty);
     }
 }
 
 void kvm_cpu_synchronize_state(CPUState *cpu)
 {
-    // printf("kvm_cpu_synchronize_state index %d dirty %d protected %d\n", cpu->cpu_index, cpu->vcpu_dirty, kvm_state->guest_state_protected);
     if (!cpu->vcpu_dirty && !kvm_state->guest_state_protected) {
         run_on_cpu(cpu, do_kvm_cpu_synchronize_state, RUN_ON_CPU_NULL);
     }
@@ -3198,7 +3193,6 @@ int kvm_cpu_exec(CPUState *cpu)
         switch (run->exit_reason) {
 #if defined(TARGET_I386)
         case KVM_EXIT_DSM_APIC_BASE:
-            // printf("KVM_EXIT_DSM_APIC_BASE\n");
             apic_base_forwarding(run->x2msr_base.id, run->x2msr_base.host, run->x2msr_base.index, run->x2msr_base.data);
             run->exit_reason = KVM_EXIT_UNKNOWN;
             ret = 0;
@@ -3210,7 +3204,6 @@ int kvm_cpu_exec(CPUState *cpu)
             ret = 0;
             break;
         case KVM_EXIT_DSM_X2_ICR:
-            // printf("KVM_EXIT_DSM_X2_ICR id %d data %llx\n", run->x2apic.id, run->x2apic.data);
             x2apic_forwarding(run->x2apic.id, run->x2apic.data);
             /* Do not replay this IPI when a later EOI MSR is emulated. */
             run->exit_reason = KVM_EXIT_UNKNOWN;
@@ -3219,7 +3212,6 @@ int kvm_cpu_exec(CPUState *cpu)
 #endif
         case KVM_EXIT_IO:
             /* Called outside BQL */
-            // printf("KVM_EXIT_IO\n");
             kvm_handle_io(run->io.port, attrs,
                           (uint8_t *)run + run->io.data_offset,
                           run->io.direction,
@@ -3254,7 +3246,6 @@ int kvm_cpu_exec(CPUState *cpu)
             break;
         case KVM_EXIT_SHUTDOWN:
             // qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
-            printf("kvm_exit_shutdown\n");
             cpu_stop_current();
             ret = 0;
             // ret = EXCP_INTERRUPT;
@@ -3293,8 +3284,6 @@ int kvm_cpu_exec(CPUState *cpu)
             trace_kvm_run_exit_system_event(cpu->cpu_index, run->system_event.type);
             switch (run->system_event.type) {
             case KVM_SYSTEM_EVENT_SHUTDOWN:
-                printf("shutdown\n");
-                fflush(stdout);
                 qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
                 ret = EXCP_INTERRUPT;
                 break;
