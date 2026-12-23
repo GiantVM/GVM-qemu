@@ -284,6 +284,11 @@ struct IntelIOMMUState {
     uint64_t cap;                   /* The value of capability reg */
     uint64_t ecap;                  /* The value of extended capability reg */
 
+    bool ddev_exact_unmap_remove; /* Reuse exact shadow UNMAP range match */
+    bool ddev_leaf_batch_read; /* One-frame legacy shadow leaf snapshots */
+    bool ddev_unmap_coalesce; /* Owner shadow-walk unmap batching */
+    bool ddev_qi_pair_read; /* Batch fetching, preserve QI execution order */
+    bool ddev_notify_context_cache; /* Reuse legacy context for owner PSI */
     uint32_t context_cache_gen;     /* Should be in [1,MAX] */
     GHashTable *iotlb;              /* IOTLB */
 

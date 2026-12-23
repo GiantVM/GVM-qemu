@@ -26,6 +26,7 @@
 #include "hw/sysbus.h"
 #include "intel_iommu_internal.h"
 #include "hw/pci/pci.h"
+#include "hw/pci/distributed-device.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/qdev-properties.h"
 #include "hw/i386/pc.h"
@@ -38,6 +39,7 @@
 #include "hw/i386/apic_internal.h"
 #include "kvm/kvm_i386.h"
 #include "migration/vmstate.h"
+#include "migration/misc.h"
 #include "trace.h"
 
 /* context entry operations */
@@ -1203,6 +1205,7 @@ typedef int (*vtd_page_walk_hook)(const IOMMUTLBEvent *event, void *private);
  * @hook_fn: hook func to be called when detected page
  * @private: private data to be passed into hook func
  * @notify_unmap: whether we should notify invalid entries
+ * @batch_leaf_reads: snapshot adjacent RAM leaf entries within this walk
  * @as: VT-d address space of the device
  * @aw: maximum address width
  * @domain: domain ID of the page walk
@@ -1212,6 +1215,8 @@ typedef struct {
     vtd_page_walk_hook hook_fn;
     void *private;
     bool notify_unmap;
+    bool batch_leaf_reads;
+    bool exact_unmap_remove;
     uint8_t aw;
     uint16_t domain_id;
 } vtd_page_walk_info;
@@ -1289,13 +1294,80 @@ static int vtd_page_walk_one(IOMMUTLBEvent *event, vtd_page_walk_info *info)
             trace_vtd_page_walk_one_skip_unmap(entry->iova, entry->addr_mask);
             return 0;
         }
-        iova_tree_remove(as->iova_tree, target);
+        /*
+         * The lookup above is still valid: no notifier callback runs before
+         * this UNMAP deletion. An exact range can remove only this one node;
+         * avoid the range helper's repeated lookup and terminating lookup.
+         * Pass our stack key, not the borrowed node being freed. Changed MAP
+         * translations keep the old path because their hook runs first.
+         */
+        if (event->type == IOMMU_NOTIFIER_UNMAP &&
+            info->exact_unmap_remove && mapped->iova == target.iova &&
+            mapped->size == target.size) {
+            iova_tree_remove_exact(as->iova_tree, &target);
+        } else {
+            iova_tree_remove(as->iova_tree, target);
+        }
     }
 
     trace_vtd_page_walk_one(info->domain_id, entry->iova,
                             entry->translated_addr, entry->addr_mask,
                             entry->perm);
     return hook_fn(event, private);
+}
+
+/*
+ * A leaf snapshot is private to one shadow-walk frame. Caching-mode guests
+ * publish table changes before their invalidation commands; the next command
+ * gets a fresh snapshot. Do not use this for live DMA translation or replay.
+ */
+typedef struct VTDLeafRead {
+    uint64_t entries[16];
+    uint32_t first, count;
+    bool failed;
+} VTDLeafRead;
+
+static uint64_t vtd_get_leaf_slpte(dma_addr_t addr, uint32_t offset,
+                                  uint64_t iova, uint64_t end,
+                                  VTDLeafRead *cache)
+{
+    unsigned count;
+    uint64_t remaining;
+    hwaddr xlat, len;
+    MemoryRegion *mr;
+
+    assert(offset < VTD_SL_PT_ENTRY_NR && iova < end);
+    if (cache->count && offset >= cache->first &&
+        offset - cache->first < cache->count) {
+        return le64_to_cpu(cache->entries[offset - cache->first]);
+    }
+    if (cache->failed || (addr & 4095) || addr > UINT64_MAX - 4095) {
+        return vtd_get_slpte(addr, offset);
+    }
+    remaining = ((end - 1) >> 12) - (iova >> 12) + 1;
+    count = MIN(ARRAY_SIZE(cache->entries), VTD_SL_PT_ENTRY_NR - offset);
+    count = MIN(count, remaining);
+    if (count < 2) {
+        return vtd_get_slpte(addr, offset);
+    }
+    /* Do not prefetch device memory or cross a translated RAM section. */
+    len = count * 8;
+    mr = address_space_translate(&address_space_memory, addr + offset * 8,
+                                 &xlat, &len, false, MEMTXATTRS_UNSPECIFIED);
+    if (!mr || !memory_region_is_ram(mr) || memory_region_is_ram_device(mr) ||
+        len < count * 8) {
+        cache->failed = true;
+        return vtd_get_slpte(addr, offset);
+    }
+    cache->count = 0;
+    if (dma_memory_read(&address_space_memory, addr + offset * 8,
+                        cache->entries, count * 8, MEMTXATTRS_UNSPECIFIED)) {
+        cache->failed = true;
+        return vtd_get_slpte(addr, offset);
+    }
+    cache->first = offset;
+    cache->count = count;
+    return le64_to_cpu(cache->entries[0]);
 }
 
 /**
@@ -1321,6 +1393,11 @@ static int vtd_page_walk_level(dma_addr_t addr, uint64_t start,
     uint64_t iova_next;
     int ret = 0;
 
+    VTDLeafRead leaf;
+
+    leaf.count = 0;
+    leaf.failed = false;
+
     trace_vtd_page_walk_level(addr, level, start, end);
 
     subpage_size = 1ULL << vtd_slpt_level_shift(level);
@@ -1330,7 +1407,9 @@ static int vtd_page_walk_level(dma_addr_t addr, uint64_t start,
         iova_next = (iova & subpage_mask) + subpage_size;
 
         offset = vtd_iova_level_offset(iova, level);
-        slpte = vtd_get_slpte(addr, offset);
+        slpte = level == 1 && info->batch_leaf_reads ?
+                vtd_get_leaf_slpte(addr, offset, iova, end, &leaf) :
+                vtd_get_slpte(addr, offset);
 
         if (slpte == (uint64_t)-1) {
             trace_vtd_page_walk_skip_read(iova, iova_next);
@@ -1558,10 +1637,70 @@ static int vtd_dev_to_context_entry(IntelIOMMUState *s, uint8_t bus_num,
     return 0;
 }
 
+typedef struct VTDShadowNotify {
+    IOMMUMemoryRegion *iommu;
+    IOMMUTLBEvent pending[32];
+    unsigned count;
+    bool coalesce;
+} VTDShadowNotify;
+
+static void vtd_shadow_notify_flush(VTDShadowNotify *ctx)
+{
+    for (unsigned i = 0; i < ctx->count; i++) {
+        memory_region_notify_iommu(ctx->iommu, 0, ctx->pending[i]);
+    }
+    ctx->count = 0;
+}
+
+/*
+ * Only batch invalid, zero-translation entries, outside migration. Combine
+ * equal-sized buddy ranges so every notification keeps a canonical mask.
+ * MAP/replacement/unknown entries are ordering barriers. Pending notifications
+ * never outlive this walk, even if the walk fails. No hardware unmap is skipped.
+ */
 static int vtd_sync_shadow_page_hook(const IOMMUTLBEvent *event,
                                      void *private)
 {
-    memory_region_notify_iommu(private, 0, *event);
+    VTDShadowNotify *ctx = private;
+    const IOMMUTLBEntry *entry = &event->entry;
+    uint64_t size = entry->addr_mask + 1;
+
+    if (!ctx->coalesce || event->type != IOMMU_NOTIFIER_UNMAP ||
+        entry->perm != IOMMU_NONE || entry->translated_addr ||
+        !size || size > 64 * KiB || (size & (size - 1)) ||
+        (entry->iova & (size - 1)) ||
+        entry->iova > UINT64_MAX - size) {
+        vtd_shadow_notify_flush(ctx);
+        memory_region_notify_iommu(ctx->iommu, 0, *event);
+        return 0;
+    }
+    if (ctx->count) {
+        const IOMMUTLBEntry *last = &ctx->pending[ctx->count - 1].entry;
+
+        if (last->target_as != entry->target_as ||
+            last->iova + last->addr_mask + 1 != entry->iova) {
+            vtd_shadow_notify_flush(ctx);
+        }
+    }
+    if (ctx->count == G_N_ELEMENTS(ctx->pending)) {
+        vtd_shadow_notify_flush(ctx);
+    }
+    ctx->pending[ctx->count++] = *event;
+    while (ctx->count > 1) {
+        IOMMUTLBEntry *left = &ctx->pending[ctx->count - 2].entry;
+        IOMMUTLBEntry *right = &ctx->pending[ctx->count - 1].entry;
+        uint64_t length = left->addr_mask + 1;
+
+        if (left->target_as != right->target_as ||
+            left->addr_mask != right->addr_mask ||
+            length > 32 * KiB ||
+            left->iova + length != right->iova ||
+            (left->iova & (2 * length - 1))) {
+            break;
+        }
+        left->addr_mask = 2 * length - 1;
+        ctx->count--;
+    }
     return 0;
 }
 
@@ -1584,16 +1723,27 @@ static int vtd_sync_shadow_page_table_range(VTDAddressSpace *vtd_as,
                                             hwaddr addr, hwaddr size)
 {
     IntelIOMMUState *s = vtd_as->iommu_state;
+    VTDShadowNotify notify = {
+        .iommu = &vtd_as->iommu,
+        .coalesce = s->ddev_unmap_coalesce && migration_is_idle(),
+    };
     vtd_page_walk_info info = {
         .hook_fn = vtd_sync_shadow_page_hook,
-        .private = (void *)&vtd_as->iommu,
+        .private = &notify,
         .notify_unmap = true,
+        .exact_unmap_remove = s->ddev_exact_unmap_remove &&
+                              migration_is_idle(),
+        .batch_leaf_reads = s->ddev_leaf_batch_read && s->caching_mode &&
+                            !s->root_scalable && migration_is_idle(),
         .aw = s->aw_bits,
         .as = vtd_as,
         .domain_id = vtd_get_domain_id(s, ce, vtd_as->pasid),
     };
 
-    return vtd_page_walk(s, ce, addr, addr + size, &info, vtd_as->pasid);
+    int ret = vtd_page_walk(s, ce, addr, addr + size, &info, vtd_as->pasid);
+
+    vtd_shadow_notify_flush(&notify);
+    return ret;
 }
 
 static int vtd_address_space_sync(VTDAddressSpace *vtd_as)
@@ -2215,6 +2365,40 @@ static void vtd_iotlb_domain_invalidate(IntelIOMMUState *s, uint16_t domain_id)
     }
 }
 
+/*
+ * Shadow notifications need the same context information as DMA translation.
+ * Reuse its positive cache in owner-local legacy mode: context invalidations,
+ * root replacement, translation toggles and reset already invalidate its
+ * generation. IOTLB invalidation alone does not invalidate a context entry.
+ * Do not cache faults or reuse scalable/PASID context state here.
+ */
+static int vtd_notify_context_entry(VTDAddressSpace *vtd_as,
+                                    VTDContextEntry *ce)
+{
+    IntelIOMMUState *s = vtd_as->iommu_state;
+    VTDContextCacheEntry *cached = &vtd_as->context_cache_entry;
+    int ret = 0;
+
+    if (!s->ddev_notify_context_cache || s->root_scalable) {
+        return vtd_dev_to_context_entry(s, pci_bus_num(vtd_as->bus),
+                                        vtd_as->devfn, ce);
+    }
+
+    vtd_iommu_lock(s);
+    if (cached->context_cache_gen == s->context_cache_gen) {
+        *ce = cached->context_entry;
+    } else {
+        ret = vtd_dev_to_context_entry(s, pci_bus_num(vtd_as->bus),
+                                       vtd_as->devfn, ce);
+        if (!ret) {
+            cached->context_entry = *ce;
+            cached->context_cache_gen = s->context_cache_gen;
+        }
+    }
+    vtd_iommu_unlock(s);
+    return ret;
+}
+
 static void vtd_iotlb_page_invalidate_notify(IntelIOMMUState *s,
                                            uint16_t domain_id, hwaddr addr,
                                              uint8_t am, uint32_t pasid)
@@ -2228,8 +2412,7 @@ static void vtd_iotlb_page_invalidate_notify(IntelIOMMUState *s,
         if (pasid != PCI_NO_PASID && pasid != vtd_as->pasid) {
             continue;
         }
-        ret = vtd_dev_to_context_entry(s, pci_bus_num(vtd_as->bus),
-                                       vtd_as->devfn, &ce);
+        ret = vtd_notify_context_entry(vtd_as, &ce);
         if (!ret && domain_id == vtd_get_domain_id(s, &ce, vtd_as->pasid)) {
             if (vtd_as_has_map_notifier(vtd_as)) {
                 /*
@@ -2733,13 +2916,64 @@ done:
     return true;
 }
 
-static bool vtd_process_inv_desc(IntelIOMMUState *s)
+/*
+ * Fetch two already-published descriptors together, without coalescing their
+ * execution. Keep the snapshot local to this fetch invocation. Ring/page
+ * boundaries and read failures retain the original single-descriptor path.
+ */
+static bool vtd_get_inv_desc_pair(IntelIOMMUState *s, VTDInvDesc pair[2])
+{
+    uint32_t dw = s->iq_dw ? 32 : 16;
+    uint32_t pending;
+    dma_addr_t addr;
+    hwaddr xlat, len = 2 * dw;
+    MemoryRegion *mr;
+    uint8_t raw[64];
+
+    if (!s->ddev_qi_pair_read || s->root_scalable ||
+        !s->iq_size || s->iq_head >= s->iq_size ||
+        s->iq_tail >= s->iq_size || s->iq_head + 1 >= s->iq_size) {
+        return false;
+    }
+    pending = (s->iq_tail + s->iq_size - s->iq_head) % s->iq_size;
+    if (pending < 2 || s->iq > UINT64_MAX - s->iq_head * (uint64_t)dw) {
+        return false;
+    }
+    addr = s->iq + s->iq_head * (uint64_t)dw;
+    if (addr > UINT64_MAX - 2 * dw ||
+        (addr & 4095) > 4096 - 2 * dw) {
+        return false;
+    }
+    /* Prefetch only ordinary RAM, never speculative MMIO reads. */
+    mr = address_space_translate(&address_space_memory, addr, &xlat, &len,
+                                 false, MEMTXATTRS_UNSPECIFIED);
+    if (!memory_region_is_ram(mr) || len < 2 * dw ||
+        dma_memory_read(&address_space_memory, addr, raw, 2 * dw,
+                        MEMTXATTRS_UNSPECIFIED)) {
+        return false;
+    }
+    memset(pair, 0, 2 * sizeof(*pair));
+    for (unsigned i = 0; i < 2; i++) {
+        pair[i].lo = ldq_le_p(raw + i * dw);
+        pair[i].hi = ldq_le_p(raw + i * dw + 8);
+        if (dw == 32) {
+            pair[i].val[2] = ldq_le_p(raw + i * dw + 16);
+            pair[i].val[3] = ldq_le_p(raw + i * dw + 24);
+        }
+    }
+    return true;
+}
+
+static bool vtd_process_inv_desc(IntelIOMMUState *s,
+                                  const VTDInvDesc *prefetched)
 {
     VTDInvDesc inv_desc;
     uint8_t desc_type;
 
     trace_vtd_inv_qi_head(s->iq_head);
-    if (!vtd_get_inv_desc(s, &inv_desc)) {
+    if (prefetched) {
+        inv_desc = *prefetched;
+    } else if (!vtd_get_inv_desc(s, &inv_desc)) {
         s->iq_last_desc_type = VTD_INV_DESC_NONE;
         return false;
     }
@@ -2812,6 +3046,8 @@ static bool vtd_process_inv_desc(IntelIOMMUState *s)
 static void vtd_fetch_inv_desc(IntelIOMMUState *s)
 {
     int qi_shift;
+    VTDInvDesc pair[2];
+    unsigned paired = 0;
 
     /* Refer to 10.4.23 of VT-d spec 3.0 */
     qi_shift = s->iq_dw ? VTD_IQH_QH_SHIFT_5 : VTD_IQH_QH_SHIFT_4;
@@ -2827,7 +3063,15 @@ static void vtd_fetch_inv_desc(IntelIOMMUState *s)
         return;
     }
     while (s->iq_head != s->iq_tail) {
-        if (!vtd_process_inv_desc(s)) {
+        const VTDInvDesc *prefetched = NULL;
+
+        if (!paired && vtd_get_inv_desc_pair(s, pair)) {
+            paired = 2;
+        }
+        if (paired) {
+            prefetched = &pair[2 - paired--];
+        }
+        if (!vtd_process_inv_desc(s, prefetched)) {
             /* Invalidation Queue Errors */
             vtd_handle_inv_queue_error(s);
             break;
@@ -4306,6 +4550,91 @@ static Notifier vtd_machine_done_notify = {
     .notify = vtd_machine_done_hook,
 };
 
+/* QMP property callbacks run with the BQL, like the QI MMIO control path. */
+static bool vtd_get_notify_context_cache(Object *obj, Error **errp)
+{
+    IntelIOMMUState *s = INTEL_IOMMU_DEVICE(obj);
+    bool enabled;
+
+    vtd_iommu_lock(s);
+    enabled = s->ddev_notify_context_cache;
+    vtd_iommu_unlock(s);
+    return enabled;
+}
+
+static void vtd_set_notify_context_cache(Object *obj, bool enabled,
+                                          Error **errp)
+{
+    IntelIOMMUState *s = INTEL_IOMMU_DEVICE(obj);
+
+    if (enabled && !ddev_iommu_enabled()) {
+        error_setg(errp, "context notification cache requires owner IOMMU");
+        return;
+    }
+    vtd_iommu_lock(s);
+    s->ddev_notify_context_cache = enabled;
+    vtd_iommu_unlock(s);
+}
+
+static bool vtd_get_qi_pair_read(Object *obj, Error **errp)
+{
+    IntelIOMMUState *s = INTEL_IOMMU_DEVICE(obj);
+    return s->ddev_qi_pair_read;
+}
+
+static void vtd_set_qi_pair_read(Object *obj, bool enabled, Error **errp)
+{
+    IntelIOMMUState *s = INTEL_IOMMU_DEVICE(obj);
+
+    if (enabled && !ddev_iommu_enabled()) {
+        error_setg(errp, "QI pair reads require owner IOMMU");
+        return;
+    }
+    s->ddev_qi_pair_read = enabled;
+}
+
+static bool vtd_get_unmap_coalesce(Object *obj, Error **errp)
+{
+    return INTEL_IOMMU_DEVICE(obj)->ddev_unmap_coalesce;
+}
+
+static void vtd_set_unmap_coalesce(Object *obj, bool enabled, Error **errp)
+{
+    if (enabled && !ddev_iommu_enabled()) {
+        error_setg(errp, "unmap coalescing requires owner IOMMU");
+        return;
+    }
+    INTEL_IOMMU_DEVICE(obj)->ddev_unmap_coalesce = enabled;
+}
+
+static bool vtd_get_exact_unmap_remove(Object *obj, Error **errp)
+{
+    return INTEL_IOMMU_DEVICE(obj)->ddev_exact_unmap_remove;
+}
+
+static void vtd_set_exact_unmap_remove(Object *obj, bool enabled, Error **errp)
+{
+    if (enabled && !ddev_iommu_enabled()) {
+        error_setg(errp, "exact shadow unmap requires owner IOMMU");
+        return;
+    }
+    INTEL_IOMMU_DEVICE(obj)->ddev_exact_unmap_remove = enabled;
+}
+
+static bool vtd_get_leaf_batch_read(Object *obj, Error **errp)
+{
+    return INTEL_IOMMU_DEVICE(obj)->ddev_leaf_batch_read;
+}
+
+static void vtd_set_leaf_batch_read(Object *obj, bool enabled, Error **errp)
+{
+    if (enabled && !ddev_iommu_enabled()) {
+        error_setg(errp, "leaf batching requires owner IOMMU");
+        return;
+    }
+    INTEL_IOMMU_DEVICE(obj)->ddev_leaf_batch_read = enabled;
+}
+
 static void vtd_realize(DeviceState *dev, Error **errp)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
@@ -4329,12 +4658,42 @@ static void vtd_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    if (ddev_iommu_enabled() &&
+        (ms->local_cpus <= 0 || ms->qemu_nums < 2 ||
+         ms->qemu_nums > DDEV_IOMMU_MAX_NODES ||
+         x86_iommu_ir_supported(x86_iommu) || s->pasid ||
+         x86_iommu->dt_supported)) {
+        error_setg(errp, "owner IOMMU requires two to four nodes, "
+                   "intremap=off, pasid=off and device-iotlb=off");
+        return;
+    }
+
+    s->ddev_notify_context_cache = ddev_iommu_enabled() &&
+        g_strcmp0(getenv("GVM_DDEV_VTD_NOTIFY_CONTEXT_CACHE"), "0") != 0;
+
+    s->ddev_unmap_coalesce = ddev_iommu_enabled() &&
+        g_strcmp0(getenv("GVM_DDEV_VTD_UNMAP_COALESCE"), "1") == 0;
+
+    s->ddev_exact_unmap_remove = ddev_iommu_enabled() &&
+        g_strcmp0(getenv("GVM_DDEV_VTD_EXACT_UNMAP_REMOVE"), "1") == 0;
+    s->ddev_leaf_batch_read = ddev_iommu_enabled() &&
+        g_strcmp0(getenv("GVM_DDEV_VTD_LEAF_BATCH_READ"), "1") == 0;
+
+    s->ddev_qi_pair_read = ddev_iommu_enabled() &&
+        g_strcmp0(getenv("GVM_DDEV_VTD_QI_PAIR_READ"), "1") == 0;
+
     QLIST_INIT(&s->vtd_as_with_notifiers);
     qemu_mutex_init(&s->iommu_lock);
     memory_region_init_io(&s->csrmem, OBJECT(s), &vtd_mem_ops, s,
                           "intel_iommu", DMAR_REG_SIZE);
-    memory_region_add_subregion(get_system_memory(),
-                                Q35_HOST_BRIDGE_IOMMU_ADDR, &s->csrmem);
+    memory_region_add_subregion(
+        get_system_memory(),
+        ddev_iommu_enabled() ?
+            ddev_iommu_address(ms->local_cpu_start_index / ms->local_cpus) :
+            Q35_HOST_BRIDGE_IOMMU_ADDR, &s->csrmem);
+    if (ddev_iommu_enabled()) {
+        ddev_iommu_register();
+    }
 
     /* Create the shared memory regions by all devices */
     memory_region_init(&s->mr_nodmar, OBJECT(s), "vtd-nodmar",
@@ -4361,6 +4720,18 @@ static void vtd_realize(DeviceState *dev, Error **errp)
     /* Pseudo address space under root PCI bus. */
     x86ms->ioapic_as = vtd_host_dma_iommu(bus, s, Q35_PSEUDO_DEVFN_IOAPIC);
     qemu_add_machine_init_done_notifier(&vtd_machine_done_notify);
+    object_property_add_bool(OBJECT(s), "ddev-exact-unmap-remove",
+                             vtd_get_exact_unmap_remove,
+                             vtd_set_exact_unmap_remove);
+    object_property_add_bool(OBJECT(s), "ddev-leaf-batch-read",
+                             vtd_get_leaf_batch_read, vtd_set_leaf_batch_read);
+    object_property_add_bool(OBJECT(s), "ddev-unmap-coalesce",
+                             vtd_get_unmap_coalesce, vtd_set_unmap_coalesce);
+    object_property_add_bool(OBJECT(s), "ddev-qi-pair-read",
+                             vtd_get_qi_pair_read, vtd_set_qi_pair_read);
+    object_property_add_bool(OBJECT(s), "ddev-notify-context-cache",
+                             vtd_get_notify_context_cache,
+                             vtd_set_notify_context_cache);
 }
 
 static void vtd_class_init(ObjectClass *klass, void *data)

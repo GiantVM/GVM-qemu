@@ -35,6 +35,7 @@ typedef struct VFIOAddressSpace {
  */
 typedef struct VFIOContainerBase {
     Object parent;
+    struct DDevVFIODMA *ddev_dma;
     VFIOAddressSpace *space;
     MemoryListener listener;
     Error *error;
@@ -50,6 +51,8 @@ typedef struct VFIOContainerBase {
     QLIST_HEAD(, VFIODevice) device_list;
     GList *iova_ranges;
     NotifierWithReturn cpr_reboot_notifier;
+    struct DDevVFIORAM *ddev_ram;
+    bool ddev_physical;
 } VFIOContainerBase;
 
 typedef struct VFIOGuestIOMMU {
@@ -73,6 +76,9 @@ typedef struct VFIORamDiscardListener {
 int vfio_container_dma_map(VFIOContainerBase *bcontainer,
                            hwaddr iova, ram_addr_t size,
                            void *vaddr, bool readonly);
+int vfio_container_dma_map_iommu(VFIOContainerBase *bcontainer,
+                                 hwaddr iova, hwaddr gpa, ram_addr_t size,
+                                 void *vaddr, bool readonly);
 int vfio_container_dma_unmap(VFIOContainerBase *bcontainer,
                              hwaddr iova, ram_addr_t size,
                              IOMMUTLBEntry *iotlb);

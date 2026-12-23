@@ -23,6 +23,9 @@
 #include <sys/ioctl.h>
 
 #include "hw/vfio/vfio-common.h"
+#include "hw/vfio/ddev-dma.h"
+#include "hw/vfio/ddev-iavf.h"
+#include "sysemu/runstate.h"
 #include "hw/hw.h"
 #include "trace.h"
 #include "qapi/error.h"
@@ -145,6 +148,96 @@ bool vfio_set_irq_signaling(VFIODevice *vbasedev, int index, int subindex,
     return false;
 }
 
+static bool vfio_ddev_sync(VFIODevice *dev, bool submit)
+{
+    int ret = ddev_vfio_dma_sync(dev->bcontainer, false);
+    if (!ret) {
+        ddev_iavf_reconcile_completion(dev);
+    }
+    if (!ret && submit) {
+        ret = ddev_vfio_dma_sync(dev->bcontainer, true);
+    }
+    if (ret) {
+        error_report("VFIO DSM DMA synchronization failed for %s: %s",
+                     dev->name, strerror(-ret));
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+    }
+    return !ret;
+}
+
+/*
+ * X710 VF BAR0 VFINT_DYN_CTLN1[0..63] and VFINT_DYN_CTL01 change
+ * interrupt masking/moderation or request writeback of already-submitted work.
+ * They do not publish new descriptor or payload addresses. Keep completion
+ * publication, but avoid a redundant guest-to-device scan for these writes.
+ * Queue tails, admin commands, other BARs and unknown devices retain full sync.
+ */
+static bool vfio_ddev_write_submits_dma(VFIORegion *region,
+                                        hwaddr addr, unsigned size)
+{
+    VFIODevice *dev = region->vbasedev;
+
+    if (dev->type != VFIO_DEVICE_TYPE_PCI ||
+        !dev->ddev_iavf_irq_control || region->nr != 0 || size != 4) {
+        return true;
+    }
+
+    return !((addr >= 0x3800 && addr <= 0x38fc && !(addr & 3)) ||
+             addr == 0x5c00);
+}
+
+static bool vfio_ddev_sync_write(VFIORegion *region, hwaddr addr,
+                                  uint64_t data, unsigned size)
+{
+    VFIODevice *dev = region->vbasedev;
+    int ret = 0;
+
+    if (region->nr == 0 && size == 4 &&
+        ((addr <= 0x3c && !(addr & 3)) ||
+         (addr >= 0x2000 && addr <= 0x203c && !(addr & 3)) ||
+         (addr >= 0x3800 && addr <= 0x38fc && !(addr & 3)))) {
+        ret = ddev_iavf_sync_data_completion(dev);
+    } else {
+        ret = ddev_iavf_sync_control_write(region, addr, size);
+    }
+    if (ret < 0) {
+        error_report("VFIO DSM scoped completion failed for %s: %s",
+                     dev->name, strerror(-ret));
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        return false;
+    }
+    if (!ret && !vfio_ddev_sync(dev, false)) {
+        return false;
+    }
+    /* ICR0_ENA changes the interrupt mask, not DMA addresses or ownership.
+     * Only a successful opt-in control sync permits skipping the legacy submit.
+     */
+    if (ret > 0 && region->nr == 0 && size == 4 && addr == 0x5000) {
+        return true;
+    }
+    ret = 0;
+    if (!vfio_ddev_write_submits_dma(region, addr, size)) {
+        return true;
+    }
+    if (region->nr == 0 && size == 4) {
+        ret = ddev_iavf_submit_rx(dev, addr, data);
+        if (!ret) {
+            ret = ddev_iavf_submit_tx(dev, addr, data);
+        }
+    }
+    if (!ret) {
+        ret = ddev_vfio_dma_sync(dev->bcontainer, true);
+    } else if (ret > 0) {
+        ret = 0;
+    }
+    if (ret) {
+        error_report("VFIO DSM DMA submission failed for %s: %s",
+                     dev->name, strerror(-ret));
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+    }
+    return !ret;
+}
+
 /*
  * IO Port/MMIO - Beware of the endians, VFIO is always little endian
  */
@@ -159,6 +252,24 @@ void vfio_region_write(void *opaque, hwaddr addr,
         uint32_t dword;
         uint64_t qword;
     } buf;
+
+    if (vbasedev->bcontainer && vbasedev->bcontainer->ddev_ram) {
+        int ret = ddev_iavf_physical_bar_write(region, addr, data, size);
+
+        if (ret < 0) {
+            error_report("VFIO sparse BAR submission failed for %s: %s",
+                         vbasedev->name, strerror(-ret));
+            vm_stop(RUN_STATE_INTERNAL_ERROR);
+            return;
+        }
+        if (ret) {
+            goto written;
+        }
+    }
+
+    if (!vfio_ddev_sync_write(region, addr, data, size)) {
+        return;
+    }
 
     switch (size) {
     case 1:
@@ -178,13 +289,20 @@ void vfio_region_write(void *opaque, hwaddr addr,
         break;
     }
 
+    /* Record submitted control data before hardware can reply to its tail. */
+    if (region->nr == 0 && size == 4) {
+        ddev_iavf_observe_write(vbasedev, addr, data);
+    }
+
     if (pwrite(vbasedev->fd, &buf, size, region->fd_offset + addr) != size) {
         error_report("%s(%s:region%d+0x%"HWADDR_PRIx", 0x%"PRIx64
                      ",%d) failed: %m",
                      __func__, vbasedev->name, region->nr,
                      addr, data, size);
+        ddev_iavf_reset(vbasedev);
     }
 
+written:
     trace_vfio_region_write(vbasedev->name, region->nr, addr, data, size);
 
     /*
@@ -217,6 +335,30 @@ uint64_t vfio_region_read(void *opaque,
                      addr, size);
         return (uint64_t)-1;
     }
+    /*
+     * Observe hardware completion/status before publishing its DMA writes.
+     * Sampling a queue head after the snapshot could otherwise expose work
+     * whose descriptors were not yet copied into guest RAM.
+     */
+    int dma_ret = 0;
+
+    if (region->nr == 0 && size == 4 &&
+        (addr == 0x4800 || addr == 0x5000 || addr == 0x6400 ||
+         addr == 0x6800 || addr == 0x7400 || addr == 0x8000 || addr == 0x8800)) {
+        dma_ret = ddev_iavf_sync_control_completion(vbasedev);
+    }
+    if (dma_ret < 0) {
+        error_report("VFIO DSM control completion synchronization failed");
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        return UINT64_MAX;
+    }
+    if (!dma_ret && !vfio_ddev_sync(vbasedev, false)) {
+        return UINT64_MAX;
+    }
+    if (region->nr == 0 && size == 4 && addr == 0x7400) {
+        ddev_iavf_observe_completion(vbasedev);
+    }
+
     switch (size) {
     case 1:
         data = buf.byte;
@@ -235,6 +377,7 @@ uint64_t vfio_region_read(void *opaque,
         break;
     }
 
+    ddev_iavf_physical_bar_read(region, addr, size, &data);
     trace_vfio_region_read(vbasedev->name, region->nr, addr, size, data);
 
     /* Same as write above */
@@ -483,6 +626,9 @@ void vfio_region_exit(VFIORegion *region)
 void vfio_region_finalize(VFIORegion *region)
 {
     int i;
+
+    g_free(region->ddev_iavf_admin);
+    region->ddev_iavf_admin = NULL;
 
     if (!region->mem) {
         return;

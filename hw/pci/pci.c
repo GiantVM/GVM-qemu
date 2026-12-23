@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/pci/distributed-device.h"
 #include "qemu/datadir.h"
 #include "qemu/units.h"
 #include "hw/irq.h"
@@ -68,6 +69,8 @@ static void pcibus_reset_hold(Object *obj, ResetType type);
 static bool pcie_has_upstream_port(PCIDevice *dev);
 
 static Property pci_props[] = {
+    DEFINE_PROP_BOOL("ddev-aggregate", PCIDevice, ddev_aggregate, false),
+    DEFINE_PROP_INT32("ddev-numa-node", PCIDevice, ddev_numa_node, -1),
     DEFINE_PROP_PCI_DEVFN("addr", PCIDevice, devfn, -1),
     DEFINE_PROP_STRING("romfile", PCIDevice, romfile),
     DEFINE_PROP_UINT32("romsize", PCIDevice, romsize, UINT32_MAX),
@@ -258,7 +261,6 @@ static const TypeInfo cxl_bus_info = {
     .class_init = pcie_bus_class_init,
 };
 
-static void pci_update_mappings(PCIDevice *d);
 static void pci_irq_handler(void *opaque, int irq_num, int level);
 static void pci_add_option_rom(PCIDevice *pdev, bool is_default_rom, Error **);
 static void pci_del_option_rom(PCIDevice *pdev);
@@ -304,6 +306,9 @@ static void pci_bus_change_irq_level(PCIBus *bus, int irq_num, int change)
 static void pci_change_irq_level(PCIDevice *pci_dev, int irq_num, int change)
 {
     PCIBus *bus;
+    if (ddev_pci_route_intx(pci_dev, irq_num, change)) {
+        return;
+    }
     for (;;) {
         int dev_irq = irq_num;
         bus = pci_get_bus(pci_dev);
@@ -418,8 +423,10 @@ static void pci_do_device_reset(PCIDevice *dev)
  */
 void pci_device_reset(PCIDevice *dev)
 {
+    ddev_pci_reset_begin(dev);
     device_cold_reset(&dev->qdev);
     pci_do_device_reset(dev);
+    ddev_pci_reset_end(dev);
 }
 
 /*
@@ -1511,12 +1518,13 @@ pcibus_t pci_bar_address(PCIDevice *d,
     return new_addr;
 }
 
-static void pci_update_mappings(PCIDevice *d)
+void pci_update_mappings(PCIDevice *d)
 {
     PCIIORegion *r;
     int i;
     pcibus_t new_addr;
 
+    ddev_pci_config_update_begin(d);
     for(i = 0; i < PCI_NUM_REGIONS; i++) {
         r = &d->io_regions[i];
 
@@ -1553,6 +1561,7 @@ static void pci_update_mappings(PCIDevice *d)
     }
 
     pci_update_vga(d);
+    ddev_pci_config_update_end(d);
 }
 
 static inline int pci_irq_disabled(PCIDevice *d)
@@ -1655,6 +1664,19 @@ void pci_set_irq(PCIDevice *pci_dev, int level)
 {
     int intx = pci_intx(pci_dev);
     pci_irq_handler(pci_dev, intx, level);
+}
+
+void ddev_pci_set_effective_irq(PCIDevice *dev, unsigned pin, bool level)
+{
+    int change;
+    assert(pin < PCI_NUM_PINS);
+    change = level - pci_irq_state(dev, pin);
+    if (!change) {
+        return;
+    }
+    pci_set_irq_state(dev, pin, level);
+    pci_update_irq_status(dev);
+    pci_change_irq_level(dev, pin, change);
 }
 
 /* Special hooks used by device assignment */

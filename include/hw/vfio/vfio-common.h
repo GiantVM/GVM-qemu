@@ -59,6 +59,7 @@ typedef struct VFIORegion {
     uint32_t nr_mmaps;
     VFIOMmap *mmaps;
     uint8_t nr; /* cache the region number for debug */
+    struct DDevIAVFAdminState *ddev_iavf_admin;
 } VFIORegion;
 
 typedef struct VFIOMigration {
@@ -125,6 +126,9 @@ typedef struct VFIODevice {
     int fd;
     int type;
     bool mdev;
+    /* Physical Intel X710 VF: BAR0 interrupt controls do not submit DMA. */
+    bool ddev_iavf_irq_control;
+    struct DDevIAVFQueues *ddev_iavf_queues;
     bool reset_works;
     bool needs_reset;
     bool no_mmap;

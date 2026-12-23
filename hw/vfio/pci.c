@@ -19,6 +19,10 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/vfio/ddev-dma.h"
+#include "hw/vfio/ddev-iavf.h"
+#include "hw/vfio/ddev-iavf-admin.h"
+#include "sysemu/runstate.h"
 #include CONFIG_DEVICES /* CONFIG_IOMMUFD */
 #include <linux/vfio.h>
 #include <sys/ioctl.h>
@@ -367,6 +371,25 @@ static void vfio_msi_interrupt(void *opaque)
         abort();
     }
 
+    int dma_ret = nr ? ddev_iavf_sync_data_completion(&vdev->vbasedev) :
+                      ddev_iavf_sync_control_completion(&vdev->vbasedev);
+    if (!dma_ret) {
+        dma_ret = ddev_vfio_dma_sync(vdev->vbasedev.bcontainer, false);
+        if (!dma_ret) {
+            ddev_iavf_reconcile_completion(&vdev->vbasedev);
+        }
+    } else if (dma_ret > 0) {
+        dma_ret = 0;
+    }
+    if (dma_ret) {
+        error_report("VFIO DSM DMA completion synchronization failed: %s",
+                     strerror(-dma_ret));
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+        return;
+    }
+    if (nr == 0) {
+        ddev_iavf_observe_completion(&vdev->vbasedev);
+    }
     msg = get_msg(&vdev->pdev, nr);
     trace_vfio_msi_interrupt(vdev->vbasedev.name, nr, msg.address, msg.data);
     notify(&vdev->pdev, nr);
@@ -2405,6 +2428,14 @@ void vfio_pci_pre_reset(VFIOPCIDevice *vdev)
     PCIDevice *pdev = &vdev->pdev;
     uint16_t cmd;
 
+    /* post_reset is called even after a failed hardware reset. Until a
+     * quiescent restart is implemented, an existing sparse gate stays failed.
+     * Fresh initial realization has no gate; pools remain until backend close.
+     */
+    if (vdev->bars[0].region.ddev_iavf_admin) {
+        vdev->bars[0].region.ddev_iavf_admin->failed = true;
+    }
+    ddev_iavf_reset(&vdev->vbasedev);
     vfio_disable_interrupts(vdev);
 
     /* Make sure the device is in D0 */
@@ -2967,6 +2998,14 @@ static void vfio_realize(PCIDevice *pdev, Error **errp)
     char uuid[UUID_STR_LEN];
     g_autofree char *name = NULL;
 
+    if (ddev_vfio_dma_enabled()) {
+        vbasedev->no_mmap = true;
+        vdev->no_kvm_msi = true;
+        vdev->no_kvm_msix = true;
+        vdev->no_kvm_ioeventfd = true;
+        vdev->no_vfio_ioeventfd = true;
+    }
+
     if (vbasedev->fd < 0 && !vbasedev->sysfsdev) {
         if (!(~vdev->host.domain || ~vdev->host.bus ||
               ~vdev->host.slot || ~vdev->host.function)) {
@@ -3027,6 +3066,19 @@ static void vfio_realize(PCIDevice *pdev, Error **errp)
     if (ret < (int)MIN(pci_config_size(&vdev->pdev), vdev->config_size)) {
         ret = ret < 0 ? -errno : -EFAULT;
         error_setg_errno(errp, -ret, "failed to read device config space");
+        goto error;
+    }
+
+    /* Match the physical ID before optional guest-visible ID overrides. */
+    vbasedev->ddev_iavf_irq_control =
+        !vbasedev->mdev &&
+        pci_get_word(pdev->config + PCI_VENDOR_ID) == 0x8086 &&
+        pci_get_word(pdev->config + PCI_DEVICE_ID) == 0x154c;
+
+    if (ddev_vfio_physical_mode() == 1 &&
+        (!vbasedev->ddev_iavf_irq_control || !vbasedev->reset_works)) {
+        error_setg(errp, "physical DMA supports only reset-capable Intel "
+                   "X710 VF (8086:154c)");
         goto error;
     }
 
@@ -3252,6 +3304,8 @@ error:
 static void vfio_instance_finalize(Object *obj)
 {
     VFIOPCIDevice *vdev = VFIO_PCI(obj);
+
+    ddev_iavf_free(&vdev->vbasedev);
 
     vfio_display_finalize(vdev);
     vfio_bars_finalize(vdev);

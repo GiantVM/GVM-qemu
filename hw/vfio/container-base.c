@@ -13,16 +13,69 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/units.h"
 #include "hw/vfio/vfio-container-base.h"
+#include "hw/vfio/ddev-dma.h"
+
+static int vfio_container_dma_map_full(VFIOContainerBase *bcontainer,
+                                       hwaddr iova, ram_addr_t size,
+                                       void *vaddr, bool readonly,
+                                       const hwaddr *gpa)
+{
+    VFIOIOMMUClass *vioc = VFIO_IOMMU_GET_CLASS(bcontainer);
+    /* A translated map is fully registered before dma_map, or rolled back. */
+    int ret = ddev_vfio_dma_map(bcontainer, iova, size, &vaddr, readonly,
+                               gpa != NULL);
+
+    if (ret) {
+        return ret;
+    }
+    if (gpa && ddev_vfio_dma_enabled()) {
+        uint64_t offset = 0;
+
+        if (*gpa + size < *gpa) {
+            ret = -EINVAL;
+            goto rollback;
+        }
+        /*
+         * Initialize the translated pool before hardware can access it.
+         * Bound each synchronization buffer even for large IOMMU leaves.
+         */
+        while (offset < size) {
+            uint64_t len = MIN(size - offset, 64 * MiB);
+
+            ret = ddev_vfio_dma_register(bcontainer, iova + offset,
+                                         *gpa + offset, len, readonly ? 1 : 0);
+            if (ret) {
+                goto rollback;
+            }
+            offset += len;
+        }
+    }
+    g_assert(vioc->dma_map);
+    ret = vioc->dma_map(bcontainer, iova, size, vaddr, readonly);
+    if (!ret) {
+        return 0;
+    }
+rollback:
+    ddev_vfio_dma_unmap(bcontainer, iova, size);
+    return ret;
+}
 
 int vfio_container_dma_map(VFIOContainerBase *bcontainer,
                            hwaddr iova, ram_addr_t size,
                            void *vaddr, bool readonly)
 {
-    VFIOIOMMUClass *vioc = VFIO_IOMMU_GET_CLASS(bcontainer);
+    return vfio_container_dma_map_full(bcontainer, iova, size,
+                                       vaddr, readonly, NULL);
+}
 
-    g_assert(vioc->dma_map);
-    return vioc->dma_map(bcontainer, iova, size, vaddr, readonly);
+int vfio_container_dma_map_iommu(VFIOContainerBase *bcontainer,
+                                 hwaddr iova, hwaddr gpa, ram_addr_t size,
+                                 void *vaddr, bool readonly)
+{
+    return vfio_container_dma_map_full(bcontainer, iova, size,
+                                       vaddr, readonly, &gpa);
 }
 
 int vfio_container_dma_unmap(VFIOContainerBase *bcontainer,
@@ -31,8 +84,14 @@ int vfio_container_dma_unmap(VFIOContainerBase *bcontainer,
 {
     VFIOIOMMUClass *vioc = VFIO_IOMMU_GET_CLASS(bcontainer);
 
+    int ret;
+
     g_assert(vioc->dma_unmap);
-    return vioc->dma_unmap(bcontainer, iova, size, iotlb);
+    ret = vioc->dma_unmap(bcontainer, iova, size, iotlb);
+    if (!ret) {
+        ret = ddev_vfio_dma_unmap(bcontainer, iova, size);
+    }
+    return ret;
 }
 
 bool vfio_container_add_section_window(VFIOContainerBase *bcontainer,
@@ -112,6 +171,7 @@ static void vfio_container_instance_finalize(Object *obj)
         g_free(giommu);
     }
 
+    ddev_vfio_dma_free(bcontainer);
     g_list_free_full(bcontainer->iova_ranges, g_free);
 }
 
