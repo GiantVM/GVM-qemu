@@ -5,7 +5,6 @@
 #include "verbs.h"
 #include "qemu/error-report.h"
 #include "qemu/thread.h"
-#include <poll.h>
 #include "gvm/interrupt-router.h"
 #include "gvm/gvm-transport.h"
 #include <rdma/rdma_cma.h>
@@ -17,11 +16,12 @@
 
 /* Private channel between same-architecture owners. */
 typedef struct ClockHello {
-    uint32_t magic, khz, qpn, lid, software, reserved;
+    uint32_t magic, khz, qpn, lid, software, hz_remainder;
     uint64_t epoch;
 } ClockHello;
 
-static uint32_t khz;
+static uint32_t khz, hz_remainder;
+static bool allow_ib;
 static uint64_t epoch;
 static QemuSemaphore ready;
 static bool active;
@@ -36,14 +36,6 @@ static bool transfer(int fd, void *data, size_t len, bool write_data)
                                  recv(fd, p, len, 0);
         if (n < 0 && errno == EINTR) {
             continue;
-        }
-        /* The IRQ bootstrap socket is nonblocking. */
-        if (n < 0 && errno == EAGAIN && (fcntl(fd, F_GETFL) & O_NONBLOCK)) {
-            struct pollfd pfd = { .fd = fd, .events = write_data ? POLLOUT : POLLIN };
-
-            if (poll(&pfd, 1, 30000) > 0) {
-                continue;
-            }
         }
         if (n <= 0) {
             return false;
@@ -80,7 +72,10 @@ static void clock_ib(int fd, ClockHello *hello)
 
 static bool handshake(int fd, bool leader, bool *ib)
 {
-    ClockHello self = { .magic = HELLO, .khz = khz, .epoch = epoch }, peer;
+    ClockHello self = {
+        .magic = HELLO, .khz = khz, .epoch = epoch,
+        .hz_remainder = hz_remainder,
+    }, peer;
     int one = 1;
     struct timeval timeout = { .tv_sec = 5 };
     uint8_t ok, other;
@@ -88,10 +83,13 @@ static bool handshake(int fd, bool leader, bool *ib)
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    clock_ib(fd, &self);
+    if (allow_ib) {
+        clock_ib(fd, &self);
+    }
     if (!transfer(fd, &self, sizeof(self), true) ||
         !transfer(fd, &peer, sizeof(peer), false) ||
-        peer.magic != HELLO || peer.khz != khz) {
+        peer.magic != HELLO || peer.khz != khz ||
+        peer.hz_remainder != hz_remainder) {
         return false;
     }
     if (!leader) {
@@ -300,54 +298,6 @@ static bool measure(int fd, bool *ib, ClockPoint *p)
     return best != UINT64_MAX;
 }
 
-/*
- * Reuse the ordered link before KVM takes ownership. Both ends exchange
- * exactly the same number of samples, leaving no bytes for the IRQ reader.
- */
-int gvm_clock_bootstrap(unsigned node, unsigned nodes, const int *fds,
-                        uint64_t hz, uint64_t *offset)
-{
-    enum { ROUNDS = 10, TIMEOUT = 30000 };
-    uint64_t hello[2] = { hz, gvm_clock_read() };
-    ClockPoint points[ROUNDS];
-    GvmClockSample sample;
-    bool ib = false;
-
-    if (!node) {
-        *offset = hello[1];
-        for (unsigned peer = 1; peer < nodes; peer++) {
-            if (gvm_tcp_send_frame(fds[peer], hello, sizeof(hello), TIMEOUT)) {
-                return -EIO;
-            }
-            for (int i = 0; i < ROUNDS * BURST; i++) {
-                if (!reply_once(fds[peer], &ib)) {
-                    return -EIO;
-                }
-            }
-        }
-        return 0;
-    }
-    if (gvm_tcp_recv_frame(fds[0], hello, sizeof(hello), TIMEOUT) != sizeof(hello)) {
-        return -EIO;
-    }
-    if (!hz || hello[0] != hz) {
-        return -EINVAL;
-    }
-    for (int i = 0; i < ROUNDS; i++) {
-        if (i) {
-            g_usleep(100000);
-        }
-        if (!measure(fds[0], &ib, &points[i])) {
-            return -EIO;
-        }
-    }
-    if (!gvm_clock_fit(points, ROUNDS, hello[1], &sample)) {
-        return -ERANGE;
-    }
-    *offset = sample.local_ticks - sample.guest_ticks;
-    return 0;
-}
-
 static void *calibrate(void *opaque)
 {
     int fd = GPOINTER_TO_INT(opaque);
@@ -365,6 +315,11 @@ static void *calibrate(void *opaque)
             }
             if (!measure(fd, &ib, &points[n])) {
                 break;
+            }
+            /* A stalled connection invalidates the previous fit. */
+            if (n && points[n].local - points[n - 1].local > khz * 500ULL) {
+                points[0] = points[n];
+                n = 0;
             }
             if (++n >= 10 && gvm_clock_fit(points, n, epoch, &sample)) {
                 int ret = apply_sample(&sample, khz);
@@ -390,12 +345,13 @@ static void *calibrate(void *opaque)
     if (!started) {
         qemu_sem_post(&ready);
     } else {
-        info_report("GVM clock: calibration ended, retaining last rate");
+        info_report("GVM clock: calibration ended, retaining last calibration");
     }
     return NULL;
 }
 
-void gvm_clock_start(unsigned node, uint32_t host, GvmClockApply apply)
+void gvm_clock_start(unsigned node, uint64_t hz, GvmClockApply apply,
+                     bool use_ib)
 {
     uint32_t n;
     char **ips = get_cluster_iplist(&n);
@@ -405,7 +361,9 @@ void gvm_clock_start(unsigned node, uint32_t host, GvmClockApply apply)
     int one = 1, fd;
 
     apply_sample = apply;
-    khz = host;
+    allow_ib = use_ib;
+    khz = hz / 1000;
+    hz_remainder = hz % 1000;
     fd = socket(AF_INET, SOCK_STREAM, 0);
     addr.sin_addr.s_addr = inet_addr(ips[0]);
     if (fd < 0 || node >= n) {

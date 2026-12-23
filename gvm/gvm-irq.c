@@ -45,7 +45,7 @@ static void start_links(unsigned node, bool notify)
         kvm_irqchip_is_split(),
     };
 #ifdef TARGET_AARCH64
-    hello.version ^= 0x380000;
+    hello.version ^= 0x780000;
 #endif
     /* Both kernels must agree on the ordered APIC-base message. */
     if (kvm_check_extension(kvm_state, KVM_CAP_GVM_IRQ_APIC_BASE) > 0) {
@@ -108,7 +108,7 @@ static void start_links(unsigned node, bool notify)
     close(listener);
 #ifdef TARGET_AARCH64
     if (!notify) {
-        int rc = gvm_arm_counter_init(node, n, fds);
+        int rc = gvm_arm_counter_init(node);
 
         if (rc < 0) {
             link_error(port, strerror(-rc));

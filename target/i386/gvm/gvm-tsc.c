@@ -35,6 +35,6 @@ void gvm_tsc_start(unsigned node, int guest_khz)
         warn_report("GVM TSC: scaling unavailable or custom frequency, using legacy clock");
         return;
     }
-    gvm_clock_start(node, host, apply_tsc);
+    gvm_clock_start(node, host * 1000ULL, apply_tsc, true);
     gvm_tsc_active = true;
 }
