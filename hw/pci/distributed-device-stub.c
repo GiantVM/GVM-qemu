@@ -49,6 +49,11 @@ unsigned ddev_pci_device_owner(PCIDevice *dev)
     return 0;
 }
 
+bool ddev_pci_userspace_msi(void)
+{
+    return false;
+}
+
 bool ddev_pci_enabled(void)
 {
     return false;

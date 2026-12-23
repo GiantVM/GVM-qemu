@@ -1165,9 +1165,22 @@ static PCIDevice *do_pci_register_device(PCIDevice *pci_dev,
         return NULL;
     }
 
+#ifdef CONFIG_GVM
+    int owner = ddev_pci_select(pci_dev);
+#endif
     if (devfn < 0) {
         for(devfn = bus->devfn_min ; devfn < ARRAY_SIZE(bus->devices);
             devfn += PCI_FUNC_MAX) {
+#ifdef CONFIG_GVM
+            /* Partition only unassigned slots by owner. */
+            if (owner >= 0) {
+                MachineState *ms = MACHINE(qdev_get_machine());
+
+                if (PCI_SLOT(devfn) % ms->qemu_nums != owner) {
+                    continue;
+                }
+            }
+#endif
             if (pci_bus_devfn_available(bus, devfn) &&
                    !pci_bus_devfn_reserved(bus, devfn)) {
                 goto found;
@@ -2113,6 +2126,9 @@ static void pci_qdev_realize(DeviceState *qdev, Error **errp)
     if (pci_dev == NULL)
         return;
 
+#ifdef CONFIG_GVM
+    ddev_pci_default_mac(pci_dev);
+#endif
     if (pc->realize) {
         pc->realize(pci_dev, &local_err);
         if (local_err) {

@@ -12,6 +12,7 @@
 #include "qemu/timer.h"
 #include "qemu/bswap.h"
 #include "qapi/error.h"
+#include "qapi/qmp/qdict.h"
 #include "exec/address-spaces.h"
 #include "hw/boards.h"
 #include "hw/pci/distributed-device.h"
@@ -19,6 +20,7 @@
 #include "hw/pci/pci_host.h"
 #include "pci-internal.h"
 #include "hw/qdev-properties.h"
+#include "hw/qdev-properties-system.h"
 #include "interrupt-router.h"
 #include "migration/rdma-gvm.h"
 #include <linux/kvm.h>
@@ -130,10 +132,90 @@ G_STATIC_ASSERT(sizeof(DDevPCIDescriptor) == 4352);
 
 G_STATIC_ASSERT(DDEV_DESCRIPTOR_PREFIX == DDEV_DIRECTORY_UPDATE_SIZE);
 
+/*
+ * Keep explicit legacy profiles opt-in per device, including an all-off
+ * override. Automatic discovery is limited to supported distributed VMs.
+ */
+static bool auto_discovery;
+static bool empty_directory;
+
+static bool ddev_pci_auto(void)
+{
+    MachineState *ms = MACHINE(qdev_get_machine());
+
+    return ms->qemu_nums >= 2 && ms->qemu_nums <= DDEV_MAX_NODES &&
+           !getenv("GVM_DDEV_DEVICE_AGGREGATION");
+}
+
 bool ddev_pci_enabled(void)
 {
     const char *value = getenv("GVM_DDEV_DEVICE_AGGREGATION");
-    return value && !strcmp(value, "1");
+
+    return value ? !strcmp(value, "1") :
+           auto_discovery && !qatomic_read(&empty_directory);
+}
+
+/*
+ * SHM and older KVM lack a kernel route to remote LAPICs. Only those
+ * configurations need the QEMU MSI proxy and userspace notifiers.
+ */
+bool ddev_pci_userspace_msi(void)
+{
+    return ddev_pci_enabled() &&
+           !MACHINE(qdev_get_machine())->gvm_irq_links;
+}
+
+/*
+ * Only cold-plugged, user-created endpoints. Never export chipset devices,
+ * automatically created defaults, bridges or remote proxies.
+ */
+int ddev_pci_select(PCIDevice *dev)
+{
+    DeviceState *qdev = DEVICE(dev);
+    static const char *const types[] = {
+        "virtio-blk-pci", "virtio-net-pci", "virtio-scsi-pci", "nvme", "e1000e",
+    };
+
+    if (!qdev->opts || qdev->hotplugged || !ddev_pci_auto() ||
+        !pci_bus_is_root(pci_get_bus(dev))) {
+        return -1;
+    }
+    if (!qdict_haskey(qdev->opts, "ddev-aggregate")) {
+        for (size_t i = 0; i < G_N_ELEMENTS(types); i++) {
+            if (object_dynamic_cast(OBJECT(dev), types[i])) {
+                dev->ddev_aggregate = true;
+                break;
+            }
+        }
+    }
+    if (dev->ddev_aggregate) {
+        MachineState *ms = MACHINE(qdev_get_machine());
+
+        return ms->local_cpu_start_index / ms->local_cpus;
+    }
+    return -1;
+}
+
+/*
+ * The per-process MAC allocator would give each owner's first NIC the
+ * same address. The devfn is unique across the shared primary root bus.
+ */
+void ddev_pci_default_mac(PCIDevice *dev)
+{
+    Object *obj = OBJECT(dev);
+    g_autofree char *mac = NULL;
+
+    if (!dev->ddev_aggregate || !ddev_pci_auto() ||
+        !pci_bus_is_root(pci_get_bus(dev)) ||
+        !object_property_find(obj, "mac")) {
+        return;
+    }
+    mac = object_property_get_str(obj, "mac", NULL);
+    if (mac && !strcmp(mac, "00:00:00:00:00:00")) {
+        uint8_t addr[] = { 0x52, 0x54, 0x00, 0x12, 0x35, dev->devfn };
+
+        qdev_prop_set_macaddr(DEVICE(dev), "mac", addr);
+    }
 }
 
 bool ddev_iommu_enabled(void)
@@ -852,6 +934,7 @@ void ddev_pci_prepare(void)
     MachineState *ms = MACHINE(qdev_get_machine());
     PCIHostState *host;
 
+    auto_discovery = !QLIST_EMPTY(&pci_host_bridges) && ddev_pci_auto();
     if (!ddev_pci_enabled()) {
         return;
     }
@@ -1036,6 +1119,7 @@ static void remote_realize(PCIDevice *dev, Error **errp)
     DDevPCIDescriptor d;
     unsigned bar;
     snapshot(descriptor(s->device_id), &d);
+    dev->ddev_numa_node = d.numa_node;
     memcpy(dev->config, d.config, d.config_size);
     memset(dev->wmask, 0, d.config_size);
     memset(dev->w1cmask, 0, d.config_size);
@@ -1083,6 +1167,7 @@ void ddev_pci_bootstrap(void)
 {
     int64_t deadline;
     unsigned owner, index, bdf;
+    bool have_devices = false;
     g_autoptr(GHashTable) ids = NULL;
 
     if (!directory) {
@@ -1107,6 +1192,12 @@ void ddev_pci_bootstrap(void)
             directory[owner].count > DDEV_MAX_DEVICES) {
             fatal_error("incompatible device directory");
         }
+        have_devices |= directory[owner].count != 0;
+    }
+    if (auto_discovery && !have_devices && !ddev_iommu_enabled()) {
+        /* Late peers still need to read our empty directory header. */
+        qatomic_set(&empty_directory, true);
+        return;
     }
     ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (owner = 0; owner < node_count; owner++) {
@@ -1553,7 +1644,7 @@ static bool bar_access(hwaddr addr, bool io, uint8_t *data,
 {
     unsigned owner;
 
-    if (!directory) {
+    if (!directory || qatomic_read(&empty_directory)) {
         return false;
     }
     if (!(size == 1 || size == 2 || size == 4 || size == 8)) {
@@ -1630,7 +1721,7 @@ bool ddev_pci_handle_pio(uint16_t port, MemTxAttrs attrs, void *data,
     unsigned i, owner, index;
     bool configuration = false;
     uint32_t address = qatomic_read(&config_address);
-    if (!directory) {
+    if (!directory || qatomic_read(&empty_directory)) {
         return false;
     }
     if (port >= 0xcf8 && port < 0xcfc) {

@@ -29,6 +29,7 @@ Architectural features
    i386/kvm-pv
    i386/giantvm-clock
    i386/giantvm-irq
+   i386/giantvm-pci
    i386/sgx
    i386/amd-memory-encryption
 

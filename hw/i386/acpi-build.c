@@ -577,6 +577,19 @@ void build_append_pci_bus_devices(Aml *parent_scope, PCIBus *bus)
         dev = aml_device("S%.02X", devfn);
         aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
 
+#ifdef CONFIG_GVM
+        if (ddev_pci_enabled() && (pdev->ddev_aggregate ||
+                                   pdev->ddev_numa_node >= 0)) {
+            MachineState *ms = MACHINE(qdev_get_machine());
+
+            unsigned node = pdev->ddev_numa_node >= 0 ?
+                pdev->ddev_numa_node : ddev_pci_device_owner(pdev);
+
+            if (ms->numa_state && node < ms->numa_state->num_nodes) {
+                aml_append(dev, aml_name_decl("_PXM", aml_int(node)));
+            }
+        }
+#endif
         call_dev_aml_func(DEVICE(bus->devices[devfn]), dev);
         /* add _DSM if device has acpi-index set */
         if (pdev->acpi_index &&

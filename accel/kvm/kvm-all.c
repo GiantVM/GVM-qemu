@@ -2284,10 +2284,7 @@ int kvm_irqchip_update_msi_route(KVMState *s, int virq, MSIMessage msg)
 int kvm_irqchip_add_irqfd_notifier_gsi(KVMState *s, EventNotifier *n,
                                        EventNotifier *rn, int virq)
 {
-    /* First RDMA backend routes MSI in QEMU; a local irqfd would inject
-     * into remote vCPU replicas. Device backends must use their fallback.
-     */
-    if (ddev_pci_enabled()) {
+    if (ddev_pci_userspace_msi()) {
         return -ENOSYS;
     }
     return kvm_irqchip_assign_irqfd(s, n, rn, virq, true);

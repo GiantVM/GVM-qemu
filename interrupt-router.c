@@ -1309,7 +1309,7 @@ bool ddev_pci_forward_msi(MSIMessage msg, int *status)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
     unsigned cpu, owner;
-    if (!ddev_pci_enabled()) {
+    if (!ddev_pci_userspace_msi()) {
         return false;
     }
     /* Initial routing contract: physical, fixed, xAPIC destinations. */

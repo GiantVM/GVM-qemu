@@ -45,6 +45,11 @@ unsigned ddev_iommu_nodes(void);
 unsigned ddev_pci_device_owner(PCIDevice *dev);
 
 bool ddev_pci_enabled(void);
+bool ddev_pci_userspace_msi(void);
+#ifdef CONFIG_GVM
+int ddev_pci_select(PCIDevice *dev);
+void ddev_pci_default_mac(PCIDevice *dev);
+#endif
 void ddev_pci_prepare(void);
 void ddev_pci_bootstrap(void);
 void ddev_pci_publish(PCIDevice *dev);

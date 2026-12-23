@@ -2748,6 +2748,8 @@ static bool qemu_machine_creation_done(Error **errp)
 
 void qmp_x_exit_preconfig(Error **errp)
 {
+    bool early_router;
+
     if (phase_check(PHASE_MACHINE_INITIALIZED)) {
         error_setg(errp, "The command is permitted only before machine initialization");
         return;
@@ -2756,7 +2758,8 @@ void qmp_x_exit_preconfig(Error **errp)
     qemu_init_board();
     qemu_create_cli_devices();
     ddev_pci_prepare();
-    if (ddev_pci_enabled()) {
+    early_router = ddev_pci_enabled();
+    if (early_router) {
         start_io_router();
         ddev_pci_bootstrap();
     }
@@ -2772,7 +2775,7 @@ void qmp_x_exit_preconfig(Error **errp)
         replay_vmstate_init();
     }
 
-    if (!ddev_pci_enabled()) {
+    if (!early_router) {
         start_io_router();
     }
 
