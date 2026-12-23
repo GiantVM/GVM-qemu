@@ -2,6 +2,7 @@
 /* Cross-host calibration only. No guest read takes this path. */
 #include "qemu/osdep.h"
 #include "gvm-tsc-fit.h"
+#include "gvm-clock-verbs.h"
 #include "qemu/error-report.h"
 #include "qemu/thread.h"
 #include "sysemu/kvm.h"
@@ -9,8 +10,6 @@
 #include "gvm-transport.h"
 #include <linux/kvm.h>
 #include <rdma/rdma_cma.h>
-#define GVM_TSC_WORKER
-#include "gvm-clock-verbs.h"
 
 #define CLOCK_PORT 47852
 #define BURST 16
@@ -27,14 +26,6 @@ static uint32_t khz;
 static uint64_t epoch;
 static QemuSemaphore ready;
 bool gvm_tsc_active;
-
-static uint64_t cycles(void)
-{
-    uint32_t lo, hi;
-
-    asm volatile("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi) :: "memory");
-    return ((uint64_t)hi << 32) | lo;
-}
 
 static bool transfer(int fd, void *data, size_t len, bool write_data)
 {
@@ -68,7 +59,6 @@ static void clock_ib(int fd, ClockHello *hello)
         return;
     }
     addr.sin_port = 0;
-    hws.counter = cycles;
     if (!rdma_bind_addr(id, (struct sockaddr *)&addr) && id->verbs &&
         id->port_num == 1 && !ibv_query_port(id->verbs, 1, &port) &&
         port.link_layer == IBV_LINK_LAYER_INFINIBAND && port.lid &&
@@ -120,7 +110,7 @@ static uint64_t stamp(uint64_t t)
 
 static int completion(uint64_t *t, struct hws_msg *m)
 {
-    return hws_poll(t, m, NULL, NULL, 20000000);
+    return hws_poll(t, m, 20000000);
 }
 
 static bool reply_ib(void)

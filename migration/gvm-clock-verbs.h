@@ -10,26 +10,27 @@
 #define HWS_GRH 40
 
 struct hws_msg { uint32_t type, seq; uint64_t t2, t3; };   /* 1 ping, 2 pong, 3 follow-up */
-struct hws_conn { uint32_t qpn, lid; };
 
 struct HwsContext {
     struct ibv_context *ctx; struct ibv_pd *pd; struct ibv_cq_ex *cq; struct ibv_qp *qp;
-    struct ibv_mr *mr; char *buf; struct ibv_ah *ah; uint32_t rqpn; clockid_t clk;
-    uint64_t c1, n1, c0, n0; double ns_per_cyc; bool have_map; uint64_t last_id;
-    struct ibv_ah *ah_cache[64]; uint16_t ah_lid[64];
-    uint64_t (*counter)(void);
+    struct ibv_mr *mr; char *buf; struct ibv_ah *ah; uint32_t rqpn;
+    uint64_t c1, n1, c0, n0; double ns_per_cyc; bool have_map;
     bool sw;
 };
-#ifdef GVM_TSC_WORKER
 static __thread struct HwsContext hws;
-#else
-static struct HwsContext hws;
-#endif
 
-static uint64_t hws_clk(clockid_t c)
+static uint64_t cycles(void)
+{
+    uint32_t lo, hi;
+
+    asm volatile("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static uint64_t hws_monotonic_ns(void)
 {
     struct timespec t;
-    clock_gettime(c, &t);
+    clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000ULL + t.tv_nsec;
 }
 static uint64_t hws_cycles(void)
@@ -40,15 +41,11 @@ static uint64_t hws_cycles(void)
     }
     return v.raw_clock.tv_sec * 1000000000ULL + v.raw_clock.tv_nsec;   /* mlx5: cycles */
 }
-static uint64_t hws_now(void)
-{
-    return hws.counter ? hws.counter() : hws_clk(hws.clk);
-}
 static void hws_map_sample(void)
 {
     uint64_t best = UINT64_MAX, bc = 0, bn = 0;
     for (int i = 0; i < 16; i++) {
-        uint64_t a = hws_now(), c = hws_cycles(), b = hws_now();
+        uint64_t a = cycles(), c = hws_cycles(), b = cycles();
         if (c && b - a < best) {
             best = b - a; bc = c; bn = a + (b - a) / 2;
         }
@@ -86,13 +83,9 @@ static int hws_setup(const char *dev)
     }
     struct ibv_cq_init_attr_ex ca = {
         .cqe = 4 * HWS_NBUF,
-        .wc_flags = IBV_WC_EX_WITH_COMPLETION_TIMESTAMP | IBV_WC_EX_WITH_BYTE_LEN |
-                    IBV_WC_EX_WITH_SRC_QP | IBV_WC_EX_WITH_SLID,
+        .wc_flags = IBV_WC_EX_WITH_COMPLETION_TIMESTAMP,
     };
     if (!(hws.cq = ibv_create_cq_ex(hws.ctx, &ca))) {
-        if (!hws.counter) {
-            return -EOPNOTSUPP;
-        }
         ca.wc_flags &= ~IBV_WC_EX_WITH_COMPLETION_TIMESTAMP;
         hws.cq = ibv_create_cq_ex(hws.ctx, &ca);
         if (!hws.cq) {
@@ -133,31 +126,17 @@ static int hws_setup(const char *dev)
         }
     }
     if (hws.sw || !hws_cycles()) {
-        if (hws.counter) {
-            hws.sw = true;
-            return 0;
-        }
-        return -EOPNOTSUPP;
+        hws.sw = true;
+        return 0;
     }
     hws_map_sample();
     return 0;
 }
 static struct ibv_ah *hws_ah(uint16_t lid)
 {
-    for (int i = 0; i < 64; i++) {
-        if (hws.ah_cache[i] && hws.ah_lid[i] == lid) {
-            return hws.ah_cache[i];
-        }
-    }
-    for (int i = 0; i < 64; i++) {
-        if (!hws.ah_cache[i]) {
-            struct ibv_ah_attr aa = { .dlid = lid, .port_num = 1 };
-            hws.ah_cache[i] = ibv_create_ah(hws.pd, &aa);
-            hws.ah_lid[i] = lid;
-            return hws.ah_cache[i];
-        }
-    }
-    return NULL;
+    struct ibv_ah_attr aa = { .dlid = lid, .port_num = 1 };
+
+    return ibv_create_ah(hws.pd, &aa);
 }
 static int hws_send(const struct hws_msg *m, uint64_t id, struct ibv_ah *ah, uint32_t qpn)
 {
@@ -171,14 +150,14 @@ static int hws_send(const struct hws_msg *m, uint64_t id, struct ibv_ah *ah, uin
     return ibv_post_send(hws.qp, &w, &bad);
 }
 /* one completion: 1 send / 2 recv / 0 timeout / -1 error; ts in NIC cycles */
-static int hws_poll(uint64_t *ts, struct hws_msg *m, uint32_t *src_qp, uint16_t *slid, uint64_t timeout_ns)
+static int hws_poll(uint64_t *ts, struct hws_msg *m, uint64_t timeout_ns)
 {
-    uint64_t end = hws_clk(CLOCK_MONOTONIC) + timeout_ns;
+    uint64_t end = hws_monotonic_ns() + timeout_ns;
     struct ibv_poll_cq_attr pa = {};
     for (;;) {
         int r = ibv_start_poll(hws.cq, &pa);
         if (r == ENOENT) {
-            if (hws_clk(CLOCK_MONOTONIC) > end) {
+            if (hws_monotonic_ns() > end) {
                 return 0;
             }
             continue;
@@ -187,23 +166,16 @@ static int hws_poll(uint64_t *ts, struct hws_msg *m, uint32_t *src_qp, uint16_t 
             return -1;
         }
         uint64_t id = hws.cq->wr_id;
-        hws.last_id = id;
         if (hws.cq->status != IBV_WC_SUCCESS) {
             ibv_end_poll(hws.cq);
             return -1;
         }
-        *ts = hws.sw ? hws_now() : ibv_wc_read_completion_ts(hws.cq);
+        *ts = hws.sw ? cycles() : ibv_wc_read_completion_ts(hws.cq);
         if (id >> 63) {
             ibv_end_poll(hws.cq);
             return 1;
         }
         memcpy(m, hws.buf + id * HWS_BUFSZ + HWS_GRH, sizeof(*m));
-        if (src_qp) {
-            *src_qp = ibv_wc_read_src_qp(hws.cq);
-        }
-        if (slid) {
-            *slid = ibv_wc_read_slid(hws.cq);
-        }
         ibv_end_poll(hws.cq);
         struct ibv_sge s = { (uintptr_t)(hws.buf + id * HWS_BUFSZ), HWS_BUFSZ, hws.mr->lkey };
         struct ibv_recv_wr w = { .wr_id = id, .sg_list = &s, .num_sge = 1 }, *bad;

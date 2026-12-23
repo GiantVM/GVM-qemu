@@ -15,7 +15,6 @@
 
 #include "qemu/osdep.h"
 #include "hw/pci/distributed-device.h"
-#include "hw/timer/gvm-hpet.h"
 #include <sys/ioctl.h>
 #include <poll.h>
 
@@ -3228,18 +3227,6 @@ int kvm_cpu_exec(CPUState *cpu)
             ret = 0;
             break;
         case KVM_EXIT_MMIO:
-            /* Only the standard HPET main counter has a local snapshot. */
-            if (!run->mmio.is_write &&
-                gvm_hpet_snapshot_addr(run->mmio.phys_addr) &&
-                (run->mmio.len == 4 || run->mmio.len == 8)) {
-                uint64_t value;
-
-                if (gvm_hpet_snapshot_local(&value)) {
-                    stn_le_p(run->mmio.data, run->mmio.len, value);
-                    ret = 0;
-                    break;
-                }
-            }
             if (ddev_pci_handle_mmio(run->mmio.phys_addr, attrs,
                                      run->mmio.data, run->mmio.len,
                                      run->mmio.is_write)) {

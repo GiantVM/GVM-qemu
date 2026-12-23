@@ -31,7 +31,6 @@
 #include "qemu/timer.h"
 #include "hw/qdev-properties.h"
 #include "hw/timer/hpet.h"
-#include "hw/timer/gvm-hpet.h"
 #include "hw/sysbus.h"
 #include "hw/rtc/mc146818rtc.h"
 #include "hw/rtc/mc146818rtc_regs.h"
@@ -152,14 +151,6 @@ static int deactivating_bit(uint64_t old, uint64_t new, uint64_t mask)
 static uint64_t hpet_get_ticks(HPETState *s)
 {
     return ns_to_ticks(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->hpet_offset);
-}
-
-static void hpet_snapshot_update(HPETState *s)
-{
-    if (s->hpet_id == 0) {
-        gvm_hpet_snapshot_update(hpet_enabled(s), s->hpet_offset,
-                                 s->hpet_counter);
-    }
 }
 
 static uint64_t hpet_get_ns(HPETState *s, uint64_t tick)
@@ -294,7 +285,6 @@ static int hpet_post_load(void *opaque, int version_id)
     if (s->timer[0].config & HPET_TN_FSB_CAP) {
         s->flags |= 1 << HPET_MSI_SUPPORT;
     }
-    hpet_snapshot_update(s);
     return 0;
 }
 
@@ -481,9 +471,6 @@ static uint64_t hpet_ram_read(void *opaque, hwaddr addr,
         case HPET_CFG:
             return s->config >> shift;
         case HPET_COUNTER:
-            if (s->hpet_id == 0 && gvm_hpet_snapshot_local(&cur_tick)) {
-                return cur_tick >> shift;
-            }
             if (hpet_enabled(s)) {
                 cur_tick = hpet_get_ticks(s);
             } else {
@@ -605,7 +592,6 @@ static void hpet_ram_write(void *opaque, hwaddr addr,
                     hpet_del_timer(&s->timer[i]);
                 }
             }
-            hpet_snapshot_update(s);
             /* i8254 and RTC output pins are disabled
              * when HPET is in legacy mode */
             if (activating_bit(old_val, new_val, HPET_CFG_LEGACY)) {
@@ -632,7 +618,6 @@ static void hpet_ram_write(void *opaque, hwaddr addr,
                 trace_hpet_ram_write_counter_write_while_enabled();
             }
             s->hpet_counter = deposit64(s->hpet_counter, shift, len, value);
-            hpet_snapshot_update(s);
             break;
         default:
             trace_hpet_ram_write_invalid();
@@ -680,7 +665,6 @@ static void hpet_reset(DeviceState *d)
     s->hpet_counter = 0ULL;
     s->hpet_offset = 0ULL;
     s->config = 0ULL;
-    hpet_snapshot_update(s);
     hpet_cfg.hpet[s->hpet_id].event_timer_block_id = (uint32_t)s->capability;
     hpet_cfg.hpet[s->hpet_id].address = sbd->mmio[0].addr;
 
@@ -759,7 +743,6 @@ static void hpet_realize(DeviceState *dev, Error **errp)
 
     qdev_init_gpio_in(dev, hpet_handle_legacy_irq, 2);
     qdev_init_gpio_out(dev, &s->pit_enabled, 1);
-    hpet_snapshot_update(s);
 }
 
 static Property hpet_device_properties[] = {

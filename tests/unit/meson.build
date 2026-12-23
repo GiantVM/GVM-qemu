@@ -50,7 +50,6 @@ tests = {
 }
 
 if gvm
-  tests += {'test-gvm-time': []}
   tests += {'test-gvm-tsc': []}
   tests += {'test-gvm-transport': ['../../migration/gvm-transport.c', '../../migration/gvm-shm.c']}
 endif

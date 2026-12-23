@@ -18,7 +18,6 @@
 #include "migration/gvm-transport.h"
 #include "migration/gvm-private-io.h"
 #include "hw/pci/distributed-device.h"
-#include "hw/timer/gvm-hpet.h"
 #include "sysemu/kvm.h"
 #include "qemu/main-loop.h"
 
@@ -292,10 +291,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
     }
     debugf("[RDMA Router] Handling message from peer %d: type=%d, len=%d, seq=%lu, cpu_index=%d\n",
            peer_id, hdr->msg_type, hdr->data_len, hdr->sequence, cpu_index);
-    if (rdma_router_is_hpet_lane() && hdr->msg_type != MMIO) {
-        error_report("Non-MMIO request on an HPET-only channel");
-        abort();
-    }
     /* 处理消息 */
     switch (hdr->msg_type) {
     case DDEV_PCI: {
@@ -381,13 +376,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
     }
     
     case MMIO: {
-        const size_t fixed = sizeof(int32_t) + sizeof(hwaddr) +
-                             sizeof(MemTxAttrs) + sizeof(int) + sizeof(bool);
-        if (rdma_router_is_hpet_lane() &&
-            hdr->data_len != fixed + 4 && hdr->data_len != fixed + 8) {
-            error_report("Invalid HPET request size");
-            abort();
-        }
         /* 解析 MMIO 数据 */
         hwaddr addr = *(hwaddr*)ptr;
         ptr += sizeof(hwaddr);
@@ -399,24 +387,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         ptr += sizeof(bool);
         void *mmio_data = ptr;
 
-        if (rdma_router_is_hpet_lane() &&
-            (!gvm_hpet_snapshot_addr(addr) || is_write || (len != 4 && len != 8) ||
-             hdr->flags || hdr->data_len != fixed + len)) {
-            error_report("HPET channels accept only snapshot reads");
-            abort();
-        }
-        /* Dedicated time channels read the published host-private snapshot.
-         * TCP carries a request/reply instead of one-sided RDMA READ, but
-         * neither path acquires the PCI directory or enters the HPET model. */
-        if (rdma_router_is_hpet_lane()) {
-            uint64_t value;
-            if (gvm_hpet_snapshot_local(&value)) {
-                memcpy(mmio_data, &value, len);
-                rdma_router_send_response(peer_id, MMIO, hdr->sequence,
-                                          mmio_data, len);
-                break;
-            }
-        }
         /* 执行 MMIO */
         if (!ddev_pci_handle_mmio(addr, attrs, mmio_data, len, is_write)) {
             address_space_rw(&address_space_memory, addr, attrs,
@@ -651,32 +621,9 @@ static void router_set_rpc_spin_ns(Object *obj, Visitor *v, const char *name,
     }
 }
 
-static char *router_get_hpet_local_state(Object *obj, Error **errp)
-{
-    return rdma_router_hpet_local_state();
-}
-static char *router_get_hpet_local_check(Object *obj, Error **errp)
-{
-    return rdma_router_hpet_local_check();
-}
-
 static char *router_get_method(Object *obj, Error **errp)
 {
     return g_strdup(gvm_transport_method());
-}
-
-static bool router_get_hpet_snapshot_reads(Object *obj, Error **errp)
-{
-    return rdma_router_get_hpet_snapshot_reads();
-}
-
-static void router_set_hpet_snapshot_reads(Object *obj, bool enabled,
-                                           Error **errp)
-{
-    if (rdma_router_set_hpet_snapshot_reads(enabled) < 0) {
-        error_setg(errp, "HPET snapshot transport switch requires a slave "
-                         "started with GVM_HPET_SNAPSHOT=1");
-    }
 }
 
 void start_io_router(void)
@@ -715,28 +662,10 @@ void start_io_router(void)
         exit(1);
     }
     
-    /*
-     * Counter reads are non-PCI accesses on both the vCPU and receiver paths.
-     * Retain the existing BAR-update/reset invalidation protocol, but avoid
-     * scanning all device descriptors (and taking their locks) for every tick.
-     */
-    if (rdma_router_hpet_lanes() &&
-        object_property_find(OBJECT(ms), "ddev-bar-miss-index")) {
-        object_property_set_bool(OBJECT(ms), "ddev-bar-miss-index", true,
-                                 &error_abort);
-    }
-
     object_property_add_str(OBJECT(ms), "gvm-method", router_get_method, NULL);
-    object_property_add_str(OBJECT(ms), "gvm-hpet-local-state",
-                            router_get_hpet_local_state, NULL);
-    object_property_add_str(OBJECT(ms), "gvm-hpet-local-check",
-                            router_get_hpet_local_check, NULL);
     object_property_add_bool(OBJECT(ms), "ddev-rdma-recv-cq-events",
                              router_get_recv_cq_events,
                              router_set_recv_cq_events);
-    object_property_add_bool(OBJECT(ms), "gvm-hpet-snapshot-reads",
-                             router_get_hpet_snapshot_reads,
-                             router_set_hpet_snapshot_reads);
     object_property_add(OBJECT(ms), "ddev-rdma-rpc-spin-ns", "uint64",
                         router_get_rpc_spin_ns, router_set_rpc_spin_ns,
                         NULL, NULL);
@@ -829,24 +758,14 @@ void pio_forwarding(uint16_t port, MemTxAttrs attrs, void *data, int direction,
 void mmio_forwarding(hwaddr addr, MemTxAttrs attrs, uint8_t *data,
                      int len, bool is_write)
 {
-    uint64_t local_counter;
-    if (!is_write && gvm_hpet_snapshot_addr(addr) && (len == 4 || len == 8) &&
-        gvm_hpet_snapshot_local(&local_counter)) {
-        memcpy(data, &local_counter, len);
-        return;
-    }
     uint8_t inline_data[sizeof(int32_t) + sizeof(hwaddr) +
                         sizeof(MemTxAttrs) + sizeof(int) + sizeof(bool) + 8];
     size_t data_size = sizeof(int32_t) + sizeof(hwaddr) +
                        sizeof(MemTxAttrs) + sizeof(int) + sizeof(bool) + len;
     uint8_t *msg_data, *ptr;
     int32_t cpu_index;
-    bool hpet_lane = rdma_router_hpet_lanes() && !is_write &&
-                     gvm_hpet_snapshot_addr(addr) && (len == 4 || len == 8);
 
-    if (!hpet_lane) {
-        qemu_mutex_lock(&io_forwarding_mutex);
-    }
+    qemu_mutex_lock(&io_forwarding_mutex);
     debugf("[RDMA Router] MMIO forwarding: addr=0x%llx, len=%d, is_write=%d\n",
            (unsigned long long)addr, len, is_write);
 
@@ -868,16 +787,7 @@ void mmio_forwarding(hwaddr addr, MemTxAttrs attrs, uint8_t *data,
     ptr += sizeof(is_write);
     memcpy(ptr, data, len);
 
-    if (hpet_lane) {
-        size_t resp_len = 0;
-        int ret = rdma_router_hpet_call(cpu_index == CPU_INDEX_ANY ? 0 :
-                                        cpu_index, MMIO, msg_data, data_size,
-                                        data, len, &resp_len);
-        if (ret < 0 || resp_len != len) {
-            error_report("HPET counter RPC failed (%d, size %zu)", ret, resp_len);
-            exit(EXIT_FAILURE);
-        }
-    } else if (!is_write) {
+    if (!is_write) {
         size_t resp_len = 0;
         rdma_router_send_request(0, MMIO, msg_data, data_size,
                                  data, &resp_len);
@@ -889,9 +799,7 @@ void mmio_forwarding(hwaddr addr, MemTxAttrs attrs, uint8_t *data,
     if (msg_data != inline_data) {
         g_free(msg_data);
     }
-    if (!hpet_lane) {
-        qemu_mutex_unlock(&io_forwarding_mutex);
-    }
+    qemu_mutex_unlock(&io_forwarding_mutex);
 }
 
 void lapic_forwarding(int cpu_index, hwaddr addr, uint32_t val)

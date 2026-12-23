@@ -39,15 +39,6 @@ int rdma_router_call(int target_id, uint16_t msg_type,
 int rdma_router_notify(int target_id, uint16_t type, const void *data,
                        size_t len);
 
-/* Opt-in HPET-only domains, selected by vCPU. No shared response CQ. */
-unsigned rdma_router_hpet_lanes(void);
-bool rdma_router_get_hpet_snapshot_reads(void);
-int rdma_router_set_hpet_snapshot_reads(bool enabled);
-bool rdma_router_is_hpet_lane(void);
-int rdma_router_hpet_call(unsigned cpu, uint16_t msg_type,
-                          const void *data, size_t len, void *reply,
-                          size_t capacity, size_t *reply_len);
-
 // 发送响应
 int rdma_router_send_response(int peer_id, uint16_t msg_type, uint64_t sequence,
                                const void *data, size_t len);
@@ -67,9 +58,6 @@ int rdma_router_set_recv_cq_events(bool enabled);
 /* Bounded synchronous CQ polling policy, 0..20000 ns, default zero. */
 uint64_t rdma_router_get_rpc_spin_ns(void);
 int rdma_router_set_rpc_spin_ns(uint64_t budget);
-
-char *rdma_router_hpet_local_state(void);
-char *rdma_router_hpet_local_check(void);
 
 // 清理
 void rdma_router_cleanup(void);

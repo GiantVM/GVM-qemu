@@ -1,13 +1,7 @@
 #include "qemu/osdep.h"
 #include "qemu/rcu.h"
-#include "qemu/host-utils.h"
-#include "hw/core/cpu.h"
-#include "sysemu/runstate.h"
 #include "qemu/atomic.h"
 #include "qemu/processor.h"
-#include "qemu/timer.h"
-#include "hw/timer/hpet.h"
-#include "hw/timer/gvm-hpet.h"
 #include <poll.h>
 #include <sys/eventfd.h>
 #include "rdma-gvm.h"
@@ -54,10 +48,6 @@ typedef struct {
     struct ibv_mr *send_mrs[RDMA_BUFFER_COUNT];
     int send_free_mask;  // legacy field; the serialized sender uses buffer 0
     bool failed;
-    struct ibv_mr *hpet_mr;
-    uint64_t hpet_remote_addr;
-    uint32_t hpet_remote_key;
-    uint64_t hpet_last_sequence, hpet_last_progress_ms;
     
     // Recv buffers
     void *recv_bufs[RDMA_BUFFER_COUNT];
@@ -86,7 +76,6 @@ typedef struct {
     pthread_t thread;
 } router_worker_t;
 
-/* Independent request/reply domains; HPET lanes never share CQs or buffers. */
 typedef struct RdmaRouterContext {
     int local_id;
     int total_nodes;
@@ -104,289 +93,14 @@ typedef struct RdmaRouterContext {
     bool recv_cq_event_wait; /* Runtime receive policy, atomic access. */
     int stop_fd;
     uint32_t rpc_spin_ns; /* Atomic; snapshot once per completion wait. */
-    bool hpet_lane;
-    unsigned buffer_count;
 } RdmaRouterContext;
 
-static RdmaRouterContext default_ctx = { .stop_fd = -1 };
-static RdmaRouterContext *hpet_lanes;
-static unsigned hpet_lane_count;
-
-/*
- * A receiver/worker owns one context for its entire lifetime. A synchronous
- * vCPU HPET call selects a lane only for that call and restores its context.
- * This also makes replies from the existing message handler use the same
- * transport domain as the incoming request.
- */
-static __thread RdmaRouterContext *router_ctx;
-#define g_ctx (*(router_ctx ? router_ctx : &default_ctx))
-
-typedef struct RouterThreadArg {
-    RdmaRouterContext *ctx;
-    int peer;
-} RouterThreadArg;
-
-bool rdma_router_is_hpet_lane(void)
-{
-    return g_ctx.hpet_lane;
-}
-
-unsigned rdma_router_hpet_lanes(void)
-{
-    return hpet_lane_count;
-}
+static RdmaRouterContext g_ctx = { .stop_fd = -1 };
 
 // 消息处理回调
 typedef int (*msg_handler_t)(int peer_id, rdma_msg_header_t *hdr, void *data);
 static msg_handler_t g_msg_handler = NULL;
 static msg_handler_t g_control_handler;
-
-
-/*
- * CPU-coherent, host-private memory on the supported x86 RDMA hosts.
- * A ring avoids retry starvation when publication is faster than three
- * RDMA READ round trips. Every slot is validated by a separate final READ.
- * No assumption of multiword RDMA READ atomicity is made.
- */
-#define HPET_SNAPSHOT_MSG 0x7ff0
-#define HPET_SNAPSHOT_SLOTS 256
-#define HPET_SNAPSHOT_ABI UINT64_C(0x47564d4850455401)
-typedef struct HpetSlot {
-    uint64_t sequence, counter, host_ns, generation;
-    uint64_t reserved[4];
-} HpetSlot;
-G_STATIC_ASSERT(sizeof(HpetSlot) == 64);
-typedef struct HpetPublication {
-    uint64_t latest;
-    uint64_t reserved[7];
-    HpetSlot slots[HPET_SNAPSHOT_SLOTS];
-} HpetPublication;
-typedef struct HpetDescriptor {
-    uint64_t address;
-    uint32_t rkey, size;
-    uint64_t abi;
-} HpetDescriptor;
-
-static HpetPublication hpet_publication QEMU_ALIGNED(64);
-static pthread_mutex_t hpet_publish_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool hpet_shadow_ready, hpet_shadow_enabled;
-static uint64_t hpet_shadow_offset, hpet_shadow_counter, hpet_generation;
-static bool hpet_snapshot_enabled, hpet_publish_running, hpet_publish_started;
-static bool hpet_snapshot_reads;
-static pthread_t hpet_publish_thread;
-static unsigned hpet_publish_cpu;
-static uint64_t hpet_publish_period_ns = 10000;
-static uint64_t hpet_publish_updates, hpet_publish_max_gap, hpet_publish_last_ns;
-
-#include "gvm-hpet-local.inc.c"
-
-static void hpet_publish_locked(void)
-{
-    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-    uint64_t seq = qatomic_read(&hpet_publication.latest) + 1;
-    HpetSlot *slot = &hpet_publication.slots[seq % HPET_SNAPSHOT_SLOTS];
-    uint64_t counter = hpet_shadow_enabled ?
-        ((uint64_t)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-         hpet_shadow_offset) / HPET_CLK_PERIOD : hpet_shadow_counter;
-
-    /* Invalidate before changing payload, publish the sequence last. */
-    qatomic_set(&slot->sequence, 0);
-    smp_wmb();
-    qatomic_set(&slot->counter, counter);
-    qatomic_set(&slot->host_ns, now);
-    qatomic_set(&slot->generation, hpet_generation);
-    smp_wmb();
-    qatomic_set(&slot->sequence, seq);
-    smp_wmb();
-    qatomic_set(&hpet_publication.latest, seq);
-    if (hpet_publish_last_ns) {
-        hpet_publish_max_gap = MAX(hpet_publish_max_gap,
-                                   now - hpet_publish_last_ns);
-    }
-    hpet_publish_last_ns = now;
-    hpet_publish_updates++;
-}
-
-void gvm_hpet_snapshot_update(bool enabled, uint64_t offset, uint64_t counter)
-{
-    pthread_mutex_lock(&hpet_publish_lock);
-    hpet_local_control_prepare();
-    hpet_shadow_ready = true;
-    hpet_shadow_enabled = enabled;
-    hpet_shadow_offset = offset;
-    hpet_shadow_counter = counter;
-    hpet_generation++;
-    hpet_local_control_commit();
-    if (hpet_snapshot_enabled && default_ctx.local_id == 0) {
-        hpet_publish_locked();
-    }
-    pthread_mutex_unlock(&hpet_publish_lock);
-}
-
-bool gvm_hpet_snapshot_local(uint64_t *counter)
-{
-    if (gvm_hpet_local_counter_read(counter)) {
-        return true;
-    }
-    if (!hpet_snapshot_enabled || default_ctx.local_id != 0) {
-        return false;
-    }
-    for (;;) {
-        uint64_t seq = qatomic_load_acquire(&hpet_publication.latest);
-        HpetSlot *slot = &hpet_publication.slots[seq % HPET_SNAPSHOT_SLOTS];
-        uint64_t before = qatomic_load_acquire(&slot->sequence);
-        uint64_t value = qatomic_read(&slot->counter);
-        uint64_t published_ns = qatomic_read(&slot->host_ns);
-        smp_rmb();
-        if (seq && before == seq && qatomic_read(&slot->sequence) == seq) {
-            if ((uint64_t)qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
-                published_ns > 1000000000ULL) {
-                fprintf(stderr, "GVM HPET: publisher stalled\n");
-                abort();
-            }
-            *counter = value;
-            return true;
-        }
-    }
-}
-
-static void *hpet_publisher(void *opaque)
-{
-    cpu_set_t affinity;
-    uint64_t next = 0;
-    CPU_ZERO(&affinity);
-    CPU_SET(hpet_publish_cpu, &affinity);
-    if (pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
-        fprintf(stderr, "GVM HPET: cannot pin publisher CPU %u\n",
-                hpet_publish_cpu);
-        abort();
-    }
-    pthread_setname_np(pthread_self(), "gvm-hpet-pub");
-    while (qatomic_read(&hpet_publish_running)) {
-        uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        if (now < next) {
-            cpu_relax();
-            continue;
-        }
-        pthread_mutex_lock(&hpet_publish_lock);
-        hpet_publish_locked();
-        pthread_mutex_unlock(&hpet_publish_lock);
-        next = now + hpet_publish_period_ns;
-    }
-    return NULL;
-}
-
-static int hpet_snapshot_start(int local_id, unsigned lanes)
-{
-    const char *mode = getenv("GVM_HPET_SNAPSHOT");
-    const char *cpu = getenv("GVM_HPET_PUBLISH_CPU");
-    const char *period = getenv("GVM_HPET_PUBLISH_NS");
-    char *end;
-    unsigned long value;
-
-    const char *local = getenv("GVM_HPET_LOCAL");
-    const char *sync = getenv("GVM_HPET_SYNC_NS");
-    if (local && strcmp(local, "0") && strcmp(local, "1")) {
-        return -EINVAL;
-    }
-    if (local && !strcmp(local, "1")) {
-        if (!mode || strcmp(mode, "1") || !lanes ||
-            default_ctx.total_nodes < 1 || default_ctx.total_nodes > 64) {
-            fprintf(stderr, "Local HPET requires 1..64 nodes and HPET snapshot lanes\n");
-            return -EINVAL;
-        }
-        if (sync) {
-            errno = 0;
-            value = strtoul(sync, &end, 10);
-            if (errno || end == sync || *end ||
-                (value && (value < 1000000 || value > 1000000000))) {
-                return -EINVAL;
-            }
-            hpet_local_period_ns = value;
-        }
-        hpet_local_enabled = true;
-    }
-    if (!mode || !strcmp(mode, "0")) {
-        return 0;
-    }
-    if (strcmp(mode, "1") || !lanes) {
-        fprintf(stderr, "GVM HPET snapshot requires independent HPET channels\n");
-        return -EINVAL;
-    }
-    if (local_id == 0) {
-        if (!cpu || !hpet_shadow_ready) {
-            fprintf(stderr, "GVM HPET snapshot needs HPET and PUBLISH_CPU\n");
-            return -EINVAL;
-        }
-        errno = 0;
-        value = strtoul(cpu, &end, 10);
-        if (errno || end == cpu || *end || value >= CPU_SETSIZE) {
-            return -EINVAL;
-        }
-        hpet_publish_cpu = value;
-        if (period) {
-            errno = 0;
-            value = strtoul(period, &end, 10);
-            if (errno || end == period || *end || value < 1000 ||
-                value > 1000000) {
-                return -EINVAL;
-            }
-            hpet_publish_period_ns = value;
-        }
-    }
-    hpet_snapshot_enabled = true;
-    qatomic_set(&hpet_snapshot_reads, local_id != 0);
-    if (!local_id) {
-        pthread_mutex_lock(&hpet_publish_lock);
-        hpet_publish_locked();
-        pthread_mutex_unlock(&hpet_publish_lock);
-        qatomic_set(&hpet_publish_running, true);
-        if (pthread_create(&hpet_publish_thread, NULL, hpet_publisher, NULL)) {
-            return -EIO;
-        }
-        hpet_publish_started = true;
-        fprintf(stderr, "GVM HPET: snapshot publisher CPU %u period %"PRIu64
-                " ns, %u slots\n", hpet_publish_cpu, hpet_publish_period_ns,
-                HPET_SNAPSHOT_SLOTS);
-    }
-    return 0;
-}
-
-static bool hpet_snapshot_descriptor(int peer, rdma_msg_header_t *hdr)
-{
-    HpetDescriptor desc;
-    rdma_conn_t *conn;
-
-    if (hdr->msg_type != HPET_SNAPSHOT_MSG) {
-        return false;
-    }
-    if (!hpet_snapshot_enabled || g_ctx.local_id || hdr->data_len ||
-        hdr->flags || !g_ctx.hpet_lane || gvm_transport_tcp) {
-        fprintf(stderr, "GVM HPET: snapshot negotiation mismatch\n");
-        abort();
-    }
-    conn = g_ctx.recv_conns[peer];
-    if (!conn->hpet_mr) {
-        conn->hpet_mr = ibv_reg_mr(conn->pd, &hpet_publication,
-                                  sizeof(hpet_publication),
-                                  IBV_ACCESS_REMOTE_READ);
-        if (!conn->hpet_mr) {
-            perror("GVM HPET register publication");
-            abort();
-        }
-    }
-    desc = (HpetDescriptor) {
-        .address = (uintptr_t)&hpet_publication,
-        .rkey = conn->hpet_mr->rkey,
-        .size = sizeof(hpet_publication),
-        .abi = HPET_SNAPSHOT_ABI,
-    };
-    if (rdma_router_send_response(peer, hdr->msg_type, hdr->sequence,
-                                   &desc, sizeof(desc)) < 0) {
-        abort();
-    }
-    return true;
-}
 
 // 前向声明
 static int create_connection(const char *host, int port, struct rdma_cm_id *server_cm_id, rdma_conn_t **out_conn, bool event_receive);
@@ -533,13 +247,16 @@ int rdma_router_set_rpc_spin_ns(uint64_t budget)
 }
 
 // ============ 初始化 ============
-static int rdma_router_init_one(int local_id, int total_nodes,
-                                char **hosts, int base_port)
+int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
 {
     debugf("[RDMA Router] Initializing local_id=%d, total=%d\n", local_id, total_nodes);
-    
-    g_ctx.buffer_count = g_ctx.hpet_lane ? 8 : RDMA_BUFFER_COUNT;
-    g_ctx.rpc_spin_ns = g_ctx.hpet_lane ? 20000 : 0;
+
+    if (total_nodes < 2 || total_nodes > 16 || base_port < 1 ||
+        (uint64_t)base_port + 2 * total_nodes * total_nodes > 65536) {
+        return -EINVAL;
+    }
+
+    g_ctx.rpc_spin_ns = 0;
     g_ctx.local_id = local_id;
     g_ctx.total_nodes = total_nodes;
     qatomic_set(&g_ctx.running, true);
@@ -684,8 +401,8 @@ static int rdma_router_init_one(int local_id, int total_nodes,
             qp_attr1.send_cq = recv_conn->cq;
             qp_attr1.recv_cq = recv_conn->cq;
             qp_attr1.qp_type = IBV_QPT_RC;
-            qp_attr1.cap.max_send_wr = g_ctx.buffer_count;
-            qp_attr1.cap.max_recv_wr = g_ctx.buffer_count;
+            qp_attr1.cap.max_send_wr = RDMA_BUFFER_COUNT;
+            qp_attr1.cap.max_recv_wr = RDMA_BUFFER_COUNT;
             qp_attr1.cap.max_send_sge = 1;
             qp_attr1.cap.max_recv_sge = 1;
             
@@ -732,8 +449,8 @@ static int rdma_router_init_one(int local_id, int total_nodes,
             qp_attr2.send_cq = resp_conn->cq;
             qp_attr2.recv_cq = resp_conn->cq;
             qp_attr2.qp_type = IBV_QPT_RC;
-            qp_attr2.cap.max_send_wr = g_ctx.buffer_count;
-            qp_attr2.cap.max_recv_wr = g_ctx.buffer_count;
+            qp_attr2.cap.max_send_wr = RDMA_BUFFER_COUNT;
+            qp_attr2.cap.max_recv_wr = RDMA_BUFFER_COUNT;
             qp_attr2.cap.max_send_sge = 1;
             qp_attr2.cap.max_recv_sge = 1;
             
@@ -787,8 +504,8 @@ static int rdma_router_init_one(int local_id, int total_nodes,
             qp_attr1.send_cq = recv_conn->cq;
             qp_attr1.recv_cq = recv_conn->cq;
             qp_attr1.qp_type = IBV_QPT_RC;
-            qp_attr1.cap.max_send_wr = g_ctx.buffer_count;
-            qp_attr1.cap.max_recv_wr = g_ctx.buffer_count;
+            qp_attr1.cap.max_send_wr = RDMA_BUFFER_COUNT;
+            qp_attr1.cap.max_recv_wr = RDMA_BUFFER_COUNT;
             qp_attr1.cap.max_send_sge = 1;
             qp_attr1.cap.max_recv_sge = 1;
             
@@ -835,8 +552,8 @@ static int rdma_router_init_one(int local_id, int total_nodes,
             qp_attr2.send_cq = resp_conn->cq;
             qp_attr2.recv_cq = resp_conn->cq;
             qp_attr2.qp_type = IBV_QPT_RC;
-            qp_attr2.cap.max_send_wr = g_ctx.buffer_count;
-            qp_attr2.cap.max_recv_wr = g_ctx.buffer_count;
+            qp_attr2.cap.max_send_wr = RDMA_BUFFER_COUNT;
+            qp_attr2.cap.max_recv_wr = RDMA_BUFFER_COUNT;
             qp_attr2.cap.max_send_sge = 1;
             qp_attr2.cap.max_recv_sge = 1;
             
@@ -915,119 +632,21 @@ start_workers:
     // 启动接收线程
     for (int i = 0; i < total_nodes; i++) {
         if (i == local_id) continue;
-        
-        if (!g_ctx.hpet_lane) {
-            router_worker_t *worker = &g_ctx.workers[i];
-            pthread_mutex_init(&worker->lock, NULL);
-            pthread_cond_init(&worker->ready, NULL);
-            RouterThreadArg *work_peer = g_new(RouterThreadArg, 1);
-            *work_peer = (RouterThreadArg) { .ctx = &g_ctx, .peer = i };
-            if (pthread_create(&worker->thread, NULL, request_worker_func,
-                               work_peer)) {
-                g_free(work_peer);
-                return -1;
-            }
+
+        router_worker_t *worker = &g_ctx.workers[i];
+        pthread_mutex_init(&worker->lock, NULL);
+        pthread_cond_init(&worker->ready, NULL);
+        if (pthread_create(&worker->thread, NULL, request_worker_func,
+                           GINT_TO_POINTER(i))) {
+            return -1;
         }
-        RouterThreadArg *peer_id = g_new(RouterThreadArg, 1);
-        *peer_id = (RouterThreadArg) { .ctx = &g_ctx, .peer = i };
         if (pthread_create(&g_ctx.recv_threads[i], NULL, recv_thread_func,
-                           peer_id)) {
-            g_free(peer_id);
+                           GINT_TO_POINTER(i))) {
             return -1;
         }
     }
     
     debugf("[RDMA Router] Initialization complete\n");
-    return 0;
-}
-
-int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
-{
-    const char *value = getenv("GVM_HPET_RPC_CHANNELS");
-    char *end;
-    unsigned long lanes = 0;
-    int ret, stride;
-
-    if (value) {
-        errno = 0;
-        lanes = strtoul(value, &end, 10);
-        if (errno || end == value || *end || lanes > 16) {
-            fprintf(stderr, "GVM_HPET_RPC_CHANNELS must be in 0..16\n");
-            return -EINVAL;
-        }
-    }
-    if (total_nodes < 2 || total_nodes > 16) {
-        return -EINVAL;
-    }
-    stride = 2 * total_nodes * total_nodes;
-    if (base_port < 1 || (uint64_t)base_port + (lanes + 2) * stride > 65536) {
-        return -EINVAL;
-    }
-    router_ctx = &default_ctx;
-    ret = rdma_router_init_one(local_id, total_nodes, hosts, base_port);
-    if (ret < 0) {
-        router_ctx = NULL;
-        return ret;
-    }
-    ret = hpet_snapshot_start(local_id, lanes);
-    if (ret < 0) {
-        router_ctx = NULL;
-        return ret;
-    }
-    hpet_lanes = g_new0(RdmaRouterContext, lanes);
-    for (unsigned i = 0; i < lanes; i++) {
-        router_ctx = &hpet_lanes[i];
-        router_ctx->stop_fd = -1;
-        router_ctx->hpet_lane = true;
-        ret = rdma_router_init_one(local_id, total_nodes, hosts,
-                                   base_port + (i + 1) * stride);
-        if (ret < 0) {
-            router_ctx = NULL;
-            return ret;
-        }
-    }
-    hpet_lane_count = lanes;
-    router_ctx = NULL;
-    if (hpet_local_enabled) {
-        router_ctx = &hpet_local_ctx;
-        router_ctx->hpet_lane = true;
-        ret = rdma_router_init_one(local_id, total_nodes, hosts,
-                                   base_port + (lanes + 1) * stride);
-        router_ctx = NULL;
-        if (ret < 0) {
-            return ret;
-        }
-        hpet_local_ctx_started = true;
-        ret = hpet_local_start(local_id);
-        if (ret < 0) {
-            return ret;
-        }
-    }
-    if (hpet_snapshot_enabled && local_id && !gvm_transport_tcp) {
-        for (unsigned i = 0; i < lanes; i++) {
-            HpetDescriptor desc;
-            size_t size = 0;
-            router_ctx = &hpet_lanes[i];
-            ret = rdma_router_call(0, HPET_SNAPSHOT_MSG, NULL, 0,
-                                   &desc, sizeof(desc), &size, 30000);
-            if (ret < 0 || size != sizeof(desc) ||
-                desc.size != sizeof(hpet_publication) || !desc.address ||
-                desc.abi != HPET_SNAPSHOT_ABI) {
-                router_ctx = NULL;
-                return -EPROTO;
-            }
-            router_ctx->request_conns[0]->hpet_remote_addr = desc.address;
-            router_ctx->request_conns[0]->hpet_remote_key = desc.rkey;
-        }
-        router_ctx = NULL;
-        fprintf(stderr, "GVM HPET: one-sided snapshot READ ready\n");
-    }
-    if (lanes) {
-        fprintf(stderr, "GVM HPET: %lu independent %s channels, %s\n", lanes,
-                gvm_transport_shm ? "SHM" : gvm_transport_tcp ? "TCP" : "RDMA",
-                hpet_snapshot_enabled ? "published counter snapshots" :
-                                        "direct master counter RPC");
-    }
     return 0;
 }
 
@@ -1064,13 +683,13 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
                 }
             }
         }
-        conn->cq = ibv_create_cq(conn->cm_id->verbs, 2 * g_ctx.buffer_count,
+        conn->cq = ibv_create_cq(conn->cm_id->verbs, 2 * RDMA_BUFFER_COUNT,
                                  conn->cq_channel ? conn : NULL,
                                  conn->cq_channel, 0);
         if (!conn->cq && conn->cq_channel) {
             ibv_destroy_comp_channel(conn->cq_channel);
             conn->cq_channel = NULL;
-            conn->cq = ibv_create_cq(conn->cm_id->verbs, 2 * g_ctx.buffer_count,
+            conn->cq = ibv_create_cq(conn->cm_id->verbs, 2 * RDMA_BUFFER_COUNT,
                                      NULL, NULL, 0);
         }
         qatomic_set(&conn->cq_wait_enabled, conn->cq_channel != NULL);
@@ -1120,12 +739,12 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
         // Create PD, CQ
         debugf("[RDMA] Creating resources\n");
         conn->pd = ibv_alloc_pd(cm_id->verbs);
-        conn->cq = ibv_create_cq(cm_id->verbs, 2 * g_ctx.buffer_count, NULL, NULL, 0);
+        conn->cq = ibv_create_cq(cm_id->verbs, 2 * RDMA_BUFFER_COUNT, NULL, NULL, 0);
     }
     
     // ========== 公共部分：分配 buffers ==========
     debugf("[RDMA] Allocating buffers\n");
-    for (int i = 0; i < g_ctx.buffer_count; i++) {
+    for (int i = 0; i < RDMA_BUFFER_COUNT; i++) {
         conn->send_bufs[i] = malloc(RDMA_BUFFER_SIZE);
         conn->send_mrs[i] = ibv_reg_mr(conn->pd, conn->send_bufs[i], RDMA_BUFFER_SIZE,
                                         IBV_ACCESS_LOCAL_WRITE);
@@ -1143,8 +762,8 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
         qp_attr.send_cq = conn->cq;
         qp_attr.recv_cq = conn->cq;
         qp_attr.qp_type = IBV_QPT_RC;
-        qp_attr.cap.max_send_wr = 2 * g_ctx.buffer_count;
-        qp_attr.cap.max_recv_wr = 2 * g_ctx.buffer_count;
+        qp_attr.cap.max_send_wr = 2 * RDMA_BUFFER_COUNT;
+        qp_attr.cap.max_recv_wr = 2 * RDMA_BUFFER_COUNT;
         qp_attr.cap.max_send_sge = 1;
         qp_attr.cap.max_recv_sge = 1;
         
@@ -1183,7 +802,7 @@ static int create_connection(const char *host, int port, struct rdma_cm_id *serv
 
 static int post_all_recvs(rdma_conn_t *conn)
 {
-    for (int i = 0; i < g_ctx.buffer_count; i++) {
+    for (int i = 0; i < RDMA_BUFFER_COUNT; i++) {
         struct ibv_sge sge;
         sge.addr = (uint64_t)conn->recv_bufs[i];
         sge.length = RDMA_BUFFER_SIZE;
@@ -1348,12 +967,9 @@ static int rdma_wait_completion(rdma_conn_t *conn, struct ibv_wc *wc)
  */
 static void *request_worker_func(void *arg)
 {
-    RouterThreadArg *thread_arg = arg;
-    int peer = thread_arg->peer;
-    router_ctx = thread_arg->ctx;
+    int peer = GPOINTER_TO_INT(arg);
     router_worker_t *worker = &g_ctx.workers[peer];
 
-    g_free(arg);
     pthread_setname_np(pthread_self(), gvm_transport_shm ? "gvm-shm-req" : gvm_transport_tcp ? "gvm-tcp-req" : "gvm-rdma-req");
     rcu_register_thread();
     for (;;) {
@@ -1468,15 +1084,10 @@ static int rdma_recv_completion(rdma_conn_t *conn, struct ibv_wc *wc)
 
 static void* recv_thread_func(void *arg)
 {
-    RouterThreadArg *thread_arg = arg;
-    int peer_id = thread_arg->peer;
-    router_ctx = thread_arg->ctx;
-    g_free(arg);
-    pthread_setname_np(pthread_self(), g_ctx.hpet_lane ? "gvm-hpet-rx" :
-                      (gvm_transport_shm ? "gvm-shm-rx" : gvm_transport_tcp ? "gvm-tcp-rx" : "gvm-rdma-rx"));
-    if (g_ctx.hpet_lane) {
-        rcu_register_thread();
-    }
+    int peer_id = GPOINTER_TO_INT(arg);
+
+    pthread_setname_np(pthread_self(), gvm_transport_shm ? "gvm-shm-rx" :
+                      gvm_transport_tcp ? "gvm-tcp-rx" : "gvm-rdma-rx");
     
     rdma_conn_t *conn = g_ctx.recv_conns[peer_id];
     debugf("[RDMA Router] Recv thread started for peer %d\n", peer_id);
@@ -1511,7 +1122,7 @@ static void* recv_thread_func(void *arg)
         
         if (wc.opcode == IBV_WC_RECV) {
             int buf_idx = wc.wr_id;
-            if (wc.wr_id >= g_ctx.buffer_count) {
+            if (wc.wr_id >= RDMA_BUFFER_COUNT) {
                 fprintf(stderr, "[RDMA] Invalid receive buffer index\n");
                 break;
             }
@@ -1557,18 +1168,7 @@ static void* recv_thread_func(void *arg)
             }
             // 🔑 现在可以慢慢处理消息了（使用副本）
             debugf("[RDMA Router] Handling message from peer %d\n", peer_id);
-            if (g_ctx.hpet_lane) {
-                /*
-                 * Counter reads cannot initiate nested RPCs. This dedicated
-                 * receiver may enter the device model without blocking the
-                 * control receiver or taking another worker wakeup.
-                 */
-                if (!hpet_local_message(peer_id, &hdr_copy, data_copy) &&
-                    !hpet_snapshot_descriptor(peer_id, &hdr_copy)) {
-                    g_msg_handler(peer_id, &hdr_copy, data_copy);
-                }
-                free(data_copy);
-            } else if (g_control_handler &&
+            if (g_control_handler &&
                 g_control_handler(peer_id, &hdr_copy, data_copy)) {
                 free(data_copy);
             } else {
@@ -1598,9 +1198,6 @@ static void* recv_thread_func(void *arg)
         }
     }
     
-    if (g_ctx.hpet_lane) {
-        rcu_unregister_thread();
-    }
     return NULL;
 }
 
@@ -1678,7 +1275,7 @@ int rdma_router_call(int target_id, uint16_t msg_type,
             continue;
         }
         if (wc.status != IBV_WC_SUCCESS || wc.opcode != IBV_WC_RECV ||
-            wc.wr_id >= g_ctx.buffer_count || wc.byte_len < sizeof(hdr)) {
+            wc.wr_id >= RDMA_BUFFER_COUNT || wc.byte_len < sizeof(hdr)) {
             result = -EPROTO;
             goto out;
         }
@@ -1715,147 +1312,6 @@ out:
         _exit(EXIT_FAILURE);
     }
     return result;
-}
-
-
-bool rdma_router_get_hpet_snapshot_reads(void)
-{
-    return qatomic_read(&hpet_snapshot_reads);
-}
-
-int rdma_router_set_hpet_snapshot_reads(bool enabled)
-{
-    /* Switch only the reader transport. The clock source stays identical. */
-    if (!hpet_snapshot_enabled || default_ctx.local_id == 0) {
-        return -ENOTSUP;
-    }
-    qatomic_set(&hpet_snapshot_reads, enabled);
-    return 0;
-}
-
-static int hpet_rdma_read(rdma_conn_t *conn, uint64_t offset, size_t len)
-{
-    struct ibv_sge sge = {
-        .addr = (uintptr_t)conn->send_bufs[0], .length = len,
-        .lkey = conn->send_mrs[0]->lkey,
-    };
-    struct ibv_send_wr wr = {
-        .wr_id = 0, .sg_list = &sge, .num_sge = 1,
-        .opcode = IBV_WR_RDMA_READ, .send_flags = IBV_SEND_SIGNALED,
-        .wr.rdma = {
-            .remote_addr = conn->hpet_remote_addr + offset,
-            .rkey = conn->hpet_remote_key,
-        },
-    }, *bad;
-    struct ibv_wc wc;
-    if (ibv_post_send(conn->qp, &wr, &bad) ||
-        rdma_wait_completion(conn, &wc) < 0 ||
-        wc.status != IBV_WC_SUCCESS || wc.opcode != IBV_WC_RDMA_READ) {
-        conn->failed = true;
-        return -EIO;
-    }
-    return 0;
-}
-
-static int hpet_snapshot_read(void *reply, size_t capacity, size_t *reply_len)
-{
-    rdma_conn_t *conn = g_ctx.request_conns[0];
-    uint64_t deadline = rdma_monotonic_ms() + 5000;
-    int ret = -ETIMEDOUT;
-
-    /* One consumer per lane owns its QP, CQ and registered scratch buffer. */
-    pthread_mutex_lock(&conn->response_lock);
-    if (conn->failed) {
-        ret = -EIO;
-        goto out;
-    }
-    if (!conn->hpet_remote_addr) {
-        ret = -ENOTCONN;
-        goto out;
-    }
-    pthread_mutex_lock(&conn->send_lock);
-    while (rdma_monotonic_ms() < deadline) {
-        uint64_t seq, verify, offset;
-        HpetSlot slot;
-        ret = hpet_rdma_read(conn, 0, sizeof(seq));
-        if (ret) {
-            break;
-        }
-        memcpy(&seq, conn->send_bufs[0], sizeof(seq));
-        if (!seq) {
-            ret = -ETIMEDOUT;
-            continue;
-        }
-        if (seq != conn->hpet_last_sequence) {
-            conn->hpet_last_sequence = seq;
-            conn->hpet_last_progress_ms = rdma_monotonic_ms();
-        } else if (rdma_monotonic_ms() -
-                   conn->hpet_last_progress_ms > 1000) {
-            ret = -ETIMEDOUT;
-            break;
-        }
-        offset = offsetof(HpetPublication, slots) +
-                 (seq % HPET_SNAPSHOT_SLOTS) * sizeof(HpetSlot);
-        ret = hpet_rdma_read(conn, offset, sizeof(slot));
-        if (ret) {
-            break;
-        }
-        memcpy(&slot, conn->send_bufs[0], sizeof(slot));
-        ret = hpet_rdma_read(conn, offset, sizeof(verify));
-        if (ret) {
-            break;
-        }
-        memcpy(&verify, conn->send_bufs[0], sizeof(verify));
-        if (slot.sequence != seq || verify != seq) {
-            ret = -ETIMEDOUT;
-            continue;
-        }
-        memcpy(reply, &slot.counter, capacity);
-        *reply_len = capacity;
-        ret = 0;
-        break;
-    }
-    pthread_mutex_unlock(&conn->send_lock);
-out:
-    pthread_mutex_unlock(&conn->response_lock);
-    return ret;
-}
-
-int rdma_router_hpet_call(unsigned cpu, uint16_t msg_type,
-                          const void *data, size_t len, void *reply,
-                          size_t capacity, size_t *reply_len)
-{
-    RdmaRouterContext *saved = router_ctx;
-    int ret;
-
-    if (!hpet_lane_count) {
-        return -ENOTSUP;
-    }
-    router_ctx = &hpet_lanes[cpu % hpet_lane_count];
-    if (qatomic_read(&hpet_snapshot_reads) && !gvm_transport_tcp) {
-        rdma_conn_t *conn = g_ctx.request_conns[0];
-
-        /* Initialization precedes any vCPU use: see router_init(). */
-        if (capacity != 4 && capacity != 8) {
-            ret = -EINVAL;
-        } else if (!conn->hpet_remote_addr) {
-            ret = -ENOTCONN;
-        } else {
-            uint64_t addr;
-            if (len < sizeof(int32_t) + sizeof(addr)) {
-                ret = -EINVAL;
-            } else {
-                memcpy(&addr, (const char *)data + sizeof(int32_t), sizeof(addr));
-                ret = gvm_hpet_snapshot_addr(addr) ?
-                    hpet_snapshot_read(reply, capacity, reply_len) : -EINVAL;
-            }
-        }
-    } else {
-        ret = rdma_router_call(0, msg_type, data, len, reply, capacity,
-                               reply_len, 30000);
-    }
-    router_ctx = saved;
-    return ret;
 }
 
 int rdma_router_send_request(int target_id, uint16_t msg_type,
@@ -1902,7 +1358,7 @@ int rdma_router_send_response(int peer_id, uint16_t msg_type, uint64_t sequence,
     return rdma_send_msg(conn, &hdr, data);
 }
 
-static void rdma_router_cleanup_one(void)
+void rdma_router_cleanup(void)
 {
     qatomic_set(&g_ctx.running, false);
     if (gvm_transport_tcp) {
@@ -1927,10 +1383,6 @@ static void rdma_router_cleanup_one(void)
     
     for (int i = 0; i < g_ctx.total_nodes; i++) {
         if (i != g_ctx.local_id) {
-            if (g_ctx.hpet_lane) {
-                pthread_join(g_ctx.recv_threads[i], NULL);
-                continue;
-            }
             router_worker_t *worker = &g_ctx.workers[i];
             pthread_mutex_lock(&worker->lock);
             pthread_cond_broadcast(&worker->ready);
@@ -1983,41 +1435,6 @@ static void rdma_router_cleanup_one(void)
         g_ctx.stop_fd = -1;
     }
     // TODO: cleanup connections, buffers, etc.
-}
-
-void rdma_router_cleanup(void)
-{
-    if (hpet_local_vm_handler) {
-        qemu_del_vm_change_state_handler(hpet_local_vm_handler);
-        hpet_local_vm_handler = NULL;
-    }
-    if (hpet_local_sync_started) {
-        qatomic_set(&hpet_local_sync_running, false);
-        pthread_join(hpet_local_sync_thread, NULL);
-        hpet_local_sync_started = false;
-    }
-    if (hpet_local_ctx_started) {
-        router_ctx = &hpet_local_ctx;
-        rdma_router_cleanup_one();
-        router_ctx = NULL;
-        hpet_local_ctx_started = false;
-    }
-    if (hpet_publish_started) {
-        qatomic_set(&hpet_publish_running, false);
-        pthread_join(hpet_publish_thread, NULL);
-        hpet_publish_started = false;
-        fprintf(stderr, "GVM HPET: published %"PRIu64
-                " snapshots, max publication gap %"PRIu64" ns\n",
-                hpet_publish_updates, hpet_publish_max_gap);
-    }
-    for (unsigned i = 0; i < hpet_lane_count; i++) {
-        router_ctx = &hpet_lanes[i];
-        rdma_router_cleanup_one();
-    }
-    hpet_lane_count = 0;
-    router_ctx = &default_ctx;
-    rdma_router_cleanup_one();
-    router_ctx = NULL;
 }
 
 // 设置消息处理回调

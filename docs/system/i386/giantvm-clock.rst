@@ -15,8 +15,8 @@ uses an independent connection. A rate estimate needs at least ten bursts
 100 ms apart. The service first tries InfiniBand UD on port 1 of the
 adapter for that address, preferring hardware completion timestamps.
 It can use software timestamps with UD or fall back to TCP. The memory
-transport is independent. No host clock is set. No HPET environment
-variables, guest changes or reserved guest pages are required.
+transport is independent. No host clock is set. No guest changes or reserved
+guest pages are required.
 
 The primary defines the virtual TSC epoch. Other owners fit frequency
 and phase using the minimum-delay exchange of each burst and up to 32
@@ -45,7 +45,6 @@ Upgrading existing deployments
 Remove the private guest time-page reservation, guest jiffies module
 settings and custom time publication environment settings from old
 launch profiles. The guest-specific hypercalls and extended HPET
-registers have been retired. Native Linux pvclock and the optional
-standard HPET main-counter snapshot remain available. Upgrade all
-owners together because the RDMA snapshot descriptor and slot size
-have changed.
+registers have been retired. Standard HPET accesses use the normal MMIO path.
+Remove the old HPET settings on all owners before restarting the VM.
+Native Linux pvclock and automatic TSC calibration are independent of HPET.
