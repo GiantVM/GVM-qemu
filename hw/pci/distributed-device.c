@@ -25,6 +25,7 @@
 #include "hw/qdev-properties-system.h"
 #include "interrupt-router.h"
 #include "migration/rdma-gvm.h"
+#include "migration/gvm-transport.h"
 #include <linux/kvm.h>
 
 #define TYPE_DDEV_REMOTE_PCI "ddev-remote-pci"
@@ -989,7 +990,8 @@ void ddev_pci_prepare(void)
     incoming_directory = g_new0(DDevPCINode, node_count);
     directory[local_node].magic = DDEV_DIRECTORY_MAGIC;
     directory[local_node].version = DDEV_DIRECTORY_VERSION;
-    directory[local_node].reserved = ddev_iommu_enabled() ? 1 : 0;
+    directory[local_node].reserved = (ddev_iommu_enabled() ? 1 : 0) |
+                                     (gvm_notify_capable ? 2 : 0);
     topology_buses = g_hash_table_new(g_str_hash, g_str_equal);
     pci_for_each_bus_depth_first(root_bus, collect_topology_bus, NULL, NULL);
     directory[local_node].count = owned_count;
@@ -1169,7 +1171,7 @@ void ddev_pci_bootstrap(void)
 {
     int64_t deadline;
     unsigned owner, index, bdf;
-    bool have_devices = false;
+    bool have_devices = false, notify = true;
     g_autoptr(GHashTable) ids = NULL;
 
     if (!directory) {
@@ -1189,17 +1191,24 @@ void ddev_pci_bootstrap(void)
         }
         if (directory[owner].magic != DDEV_DIRECTORY_MAGIC ||
             directory[owner].version != DDEV_DIRECTORY_VERSION ||
-            directory[owner].reserved !=
+            (directory[owner].reserved & ~2U) !=
                 (ddev_iommu_enabled() ? 1 : 0) ||
             directory[owner].count > DDEV_MAX_DEVICES) {
             fatal_error("incompatible device directory");
         }
         have_devices |= directory[owner].count != 0;
+        notify &= !!(directory[owner].reserved & 2);
     }
     if (auto_discovery && !have_devices && !ddev_iommu_enabled()) {
         /* Late peers still need to read our empty directory header. */
         qatomic_set(&empty_directory, true);
         return;
+    }
+    if (have_devices && notify) {
+        /* Peers still fetching our directory header need the BQL. */
+        bql_unlock();
+        gvm_notify_start(local_node);
+        bql_lock();
     }
     ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (owner = 0; owner < node_count; owner++) {

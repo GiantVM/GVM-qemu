@@ -342,6 +342,10 @@ static int virtio_pci_ioeventfd_assign(DeviceState *d, EventNotifier *notifier,
     hwaddr legacy_addr = VIRTIO_PCI_QUEUE_NOTIFY;
 
     if (assign) {
+#ifdef CONFIG_GVM
+        /* Keep the tag until memory transaction commit, including on DEL. */
+        notifier->gvm_queue = proxy->pci_dev.ddev_aggregate;
+#endif
         if (modern) {
             memory_region_add_eventfd(modern_mr, modern_addr, 0,
                                       false, n, notifier);

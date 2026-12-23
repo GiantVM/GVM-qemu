@@ -105,6 +105,40 @@ through the normal interrupt route instead of binding the event directly
 to an irqfd. Use matching QEMU versions for PCI address acknowledgements
 and PCIe bridge synchronization.
 
+Cross-owner virtqueue notifications
+------------------------------------
+
+When all owners advertise KVM_CAP_GVM_IOEVENTFD and aggregate PCI devices,
+QEMU bootstraps a second kernel link on TCP port 47854. With the RDMA
+transport the socket is only used to establish a separate reliable queue
+pair. The kernel IRQ links continue to use their own queues. Use matching
+QEMU builds on every owner. No new command line option is required.
+
+QEMU tags host notifiers of aggregated virtio-pci devices. After the usual
+KVM_IOEVENTFD registration, KVM_GVM_IOEVENTFD exports a matching rule.
+Only an address, matching criteria and a versioned slot cross the network.
+Each VM can export up to 4096 rules, including aliases. Other nodes install
+the rule on their KVM MMIO or PIO bus. Zero-length MMIO rules also use
+the fast MMIO bus. Local writes still use the native eventfd registration.
+
+On a remote match KVM queues a kick and resumes the vCPU without waiting
+for an RPC reply. Repeated kicks pending for a slot are counted together.
+The owner signals the original eventfd. Removing the remote rule waits for
+in-flight bus writers and a FIFO acknowledgement before releasing the
+eventfd reference. A failed link or an unconfirmed registration stops the
+VM. No outstanding write is retried. Shared memory, missing kernel support
+and devices with ioeventfd disabled retain userspace forwarding. NVMe
+doorbells and DMA are outside this mechanism.
+
+For a four-vCPU guest with the Q35 placement above, include
+``tests/gvm/ioeventfd-rebind.sh`` in the disposable initramfs and run it
+before the smoke test. It needs taskset, dd and two unmounted virtio-blk
+scratch disks. It unbinds and rebinds each PCI driver twice and issues
+direct reads on a CPU of the opposite node. Check for four REBOUND lines.
+After a clean guest shutdown compare each kernel's ``kvm-gvm: notify``
+summary. Sent and received kick counts should match across peers. Packets
+may be fewer than kicks. The counters exclude local eventfd signals.
+
 Known limitations
 -----------------
 

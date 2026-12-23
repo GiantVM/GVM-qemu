@@ -15,6 +15,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/pci/distributed-device.h"
+#include "migration/gvm-transport.h"
 #include <sys/ioctl.h>
 #include <poll.h>
 
@@ -1276,7 +1277,27 @@ static uint32_t adjust_ioeventfd_endianness(uint32_t val, uint32_t size)
     return val;
 }
 
-static int kvm_set_ioeventfd_mmio(int fd, hwaddr addr, uint32_t val,
+static int kvm_queue_eventfd(EventNotifier *e, struct kvm_ioeventfd *iofd)
+{
+#ifdef CONFIG_GVM
+    if (gvm_notify_active && e->gvm_queue) {
+        bool remove = iofd->flags & KVM_IOEVENTFD_FLAG_DEASSIGN;
+        int ret;
+
+        /* Publish after local registration. Drain before local removal. */
+        ret = kvm_vm_ioctl(kvm_state, remove ? KVM_GVM_IOEVENTFD :
+                           KVM_IOEVENTFD, iofd);
+        if (ret < 0) {
+            return ret;
+        }
+        return kvm_vm_ioctl(kvm_state, remove ? KVM_IOEVENTFD :
+                            KVM_GVM_IOEVENTFD, iofd);
+    }
+#endif
+    return kvm_vm_ioctl(kvm_state, KVM_IOEVENTFD, iofd);
+}
+
+static int kvm_set_ioeventfd_mmio(EventNotifier *e, hwaddr addr, uint32_t val,
                                   bool assign, uint32_t size, bool datamatch)
 {
     int ret;
@@ -1285,10 +1306,10 @@ static int kvm_set_ioeventfd_mmio(int fd, hwaddr addr, uint32_t val,
         .addr = addr,
         .len = size,
         .flags = 0,
-        .fd = fd,
+        .fd = event_notifier_get_fd(e),
     };
 
-    trace_kvm_set_ioeventfd_mmio(fd, (uint64_t)addr, val, assign, size,
+    trace_kvm_set_ioeventfd_mmio(iofd.fd, (uint64_t)addr, val, assign, size,
                                  datamatch);
     if (!kvm_enabled()) {
         return -ENOSYS;
@@ -1301,7 +1322,7 @@ static int kvm_set_ioeventfd_mmio(int fd, hwaddr addr, uint32_t val,
         iofd.flags |= KVM_IOEVENTFD_FLAG_DEASSIGN;
     }
 
-    ret = kvm_vm_ioctl(kvm_state, KVM_IOEVENTFD, &iofd);
+    ret = kvm_queue_eventfd(e, &iofd);
 
     if (ret < 0) {
         return -errno;
@@ -1310,7 +1331,7 @@ static int kvm_set_ioeventfd_mmio(int fd, hwaddr addr, uint32_t val,
     return 0;
 }
 
-static int kvm_set_ioeventfd_pio(int fd, uint16_t addr, uint16_t val,
+static int kvm_set_ioeventfd_pio(EventNotifier *e, uint16_t addr, uint16_t val,
                                  bool assign, uint32_t size, bool datamatch)
 {
     struct kvm_ioeventfd kick = {
@@ -1318,10 +1339,10 @@ static int kvm_set_ioeventfd_pio(int fd, uint16_t addr, uint16_t val,
         .addr = addr,
         .flags = KVM_IOEVENTFD_FLAG_PIO,
         .len = size,
-        .fd = fd,
+        .fd = event_notifier_get_fd(e),
     };
     int r;
-    trace_kvm_set_ioeventfd_pio(fd, addr, val, assign, size, datamatch);
+    trace_kvm_set_ioeventfd_pio(kick.fd, addr, val, assign, size, datamatch);
     if (!kvm_enabled()) {
         return -ENOSYS;
     }
@@ -1331,7 +1352,7 @@ static int kvm_set_ioeventfd_pio(int fd, uint16_t addr, uint16_t val,
     if (!assign) {
         kick.flags |= KVM_IOEVENTFD_FLAG_DEASSIGN;
     }
-    r = kvm_vm_ioctl(kvm_state, KVM_IOEVENTFD, &kick);
+    r = kvm_queue_eventfd(e, &kick);
     if (r < 0) {
         return r;
     }
@@ -1786,10 +1807,9 @@ static void kvm_mem_ioeventfd_add(MemoryListener *listener,
                                   bool match_data, uint64_t data,
                                   EventNotifier *e)
 {
-    int fd = event_notifier_get_fd(e);
     int r;
 
-    r = kvm_set_ioeventfd_mmio(fd, section->offset_within_address_space,
+    r = kvm_set_ioeventfd_mmio(e, section->offset_within_address_space,
                                data, true, int128_get64(section->size),
                                match_data);
     if (r < 0) {
@@ -1804,10 +1824,9 @@ static void kvm_mem_ioeventfd_del(MemoryListener *listener,
                                   bool match_data, uint64_t data,
                                   EventNotifier *e)
 {
-    int fd = event_notifier_get_fd(e);
     int r;
 
-    r = kvm_set_ioeventfd_mmio(fd, section->offset_within_address_space,
+    r = kvm_set_ioeventfd_mmio(e, section->offset_within_address_space,
                                data, false, int128_get64(section->size),
                                match_data);
     if (r < 0) {
@@ -1822,10 +1841,9 @@ static void kvm_io_ioeventfd_add(MemoryListener *listener,
                                  bool match_data, uint64_t data,
                                  EventNotifier *e)
 {
-    int fd = event_notifier_get_fd(e);
     int r;
 
-    r = kvm_set_ioeventfd_pio(fd, section->offset_within_address_space,
+    r = kvm_set_ioeventfd_pio(e, section->offset_within_address_space,
                               data, true, int128_get64(section->size),
                               match_data);
     if (r < 0) {
@@ -1841,10 +1859,9 @@ static void kvm_io_ioeventfd_del(MemoryListener *listener,
                                  EventNotifier *e)
 
 {
-    int fd = event_notifier_get_fd(e);
     int r;
 
-    r = kvm_set_ioeventfd_pio(fd, section->offset_within_address_space,
+    r = kvm_set_ioeventfd_pio(e, section->offset_within_address_space,
                               data, false, int128_get64(section->size),
                               match_data);
     if (r < 0) {

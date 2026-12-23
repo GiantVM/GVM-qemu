@@ -28,6 +28,9 @@ void event_notifier_init_fd(EventNotifier *e, int fd)
 {
     e->rfd = fd;
     e->wfd = fd;
+#ifdef CONFIG_GVM
+    e->gvm_queue = false;
+#endif
     e->initialized = true;
 }
 #endif
@@ -63,6 +66,9 @@ int event_notifier_init(EventNotifier *e, int active)
         e->rfd = fds[0];
         e->wfd = fds[1];
     }
+#ifdef CONFIG_GVM
+    e->gvm_queue = false;
+#endif
     e->initialized = true;
     if (active) {
         event_notifier_set(e);

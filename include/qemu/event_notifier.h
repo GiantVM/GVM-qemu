@@ -25,6 +25,9 @@ struct EventNotifier {
     int rfd;
     int wfd;
     bool initialized;
+#ifdef CONFIG_GVM
+    bool gvm_queue;
+#endif
 #endif
 };
 

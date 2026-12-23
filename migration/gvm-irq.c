@@ -9,18 +9,23 @@
 #include <linux/kvm.h>
 
 #define IRQ_PORT 47853
+#define NOTIFY_PORT 47854
+
+bool gvm_notify_capable;
+bool gvm_notify_active;
 typedef struct IrqHello {
     uint32_t version, node, nodes, cpus, split;
 } IrqHello;
 
-static void irq_error(const char *why)
+static void link_error(int port, const char *why)
 {
-    error_report("GiantVM IRQ setup failed on port %d: %s", IRQ_PORT, why);
+    error_report("GiantVM link setup failed on port %d: %s", port, why);
     exit(EXIT_FAILURE);
 }
 
-void gvm_irq_start(unsigned node)
+static void start_links(unsigned node, bool notify)
 {
+    int port = notify ? NOTIFY_PORT : IRQ_PORT;
     MachineState *ms = MACHINE(qdev_get_machine());
     uint32_t n;
     char **ips = get_cluster_iplist(&n);
@@ -36,10 +41,13 @@ void gvm_irq_start(unsigned node)
         rdma ? 0x49525103 : 0x49525102, node, n, ms->smp.cpus,
         kvm_irqchip_is_split(),
     };
-    int listener = gvm_tcp_listen(ips[node], IRQ_PORT);
+    if (notify) {
+        hello.version ^= 0x10000;
+    }
+    int listener = gvm_tcp_listen(ips[node], port);
 
     if (listener < 0) {
-        irq_error(strerror(-listener));
+        link_error(port, strerror(-listener));
     }
     for (unsigned i = 0; i < n; i++) {
         fds[i] = -1;
@@ -56,10 +64,10 @@ void gvm_irq_start(unsigned node)
         if (i == node) {
             continue;
         }
-        fd = i < node ? gvm_tcp_connect_from(ips[node], ips[i], IRQ_PORT) :
+        fd = i < node ? gvm_tcp_connect_from(ips[node], ips[i], port) :
                         gvm_tcp_accept(listener);
         if (fd < 0) {
-            irq_error(strerror(-fd));
+            link_error(port, strerror(-fd));
         }
         if (gvm_tcp_send_frame(fd, &hello, sizeof(hello), 5000) ||
             gvm_tcp_recv_frame(fd, &peer, sizeof(peer), 5000) != sizeof(peer) ||
@@ -69,29 +77,49 @@ void gvm_irq_start(unsigned node)
             (i < node ? peer.node != i : peer.node < node) ||
             getpeername(fd, (struct sockaddr *)&addr, &len) ||
             addr.sin_addr.s_addr != inet_addr(ips[peer.node])) {
-            irq_error("inconsistent peer, topology or irqchip mode");
+            link_error(port, "inconsistent peer, topology or irqchip mode");
         }
         size_t bytes = sizeof(*ids) * ms->smp.cpus;
 
         if (gvm_tcp_send_frame(fd, ids, bytes, 5000) ||
             gvm_tcp_recv_frame(fd, other, bytes, 5000) != bytes ||
             memcmp(ids, other, bytes)) {
-            irq_error("owners have different APIC IDs");
+            link_error(port, "owners have different APIC IDs");
         }
         fds[peer.node] = fd;
     }
     close(listener);
-    int ret = kvm_vm_ioctl(kvm_state, rdma ? KVM_GVM_IRQ_RDMA_LINKS :
-                           KVM_GVM_IRQ_LINKS, &cfg);
+    unsigned long cmd = rdma ? KVM_GVM_IRQ_RDMA_LINKS : KVM_GVM_IRQ_LINKS;
+    int ret = kvm_vm_ioctl(kvm_state, notify ? KVM_GVM_NOTIFY_LINKS : cmd,
+                           &cfg);
     if (ret < 0) {
-        irq_error(strerror(-ret));
+        link_error(port, strerror(-ret));
     }
     for (unsigned i = 0; i < n; i++) {
         if (i != node) {
             close(fds[i]);
         }
     }
+    if (notify) {
+        gvm_notify_active = true;
+        info_report("GiantVM remote ioeventfd in KVM, transport=%s",
+                    rdma ? "rdma" : "tcp");
+        return;
+    }
     info_report("GiantVM IRQ routing in KVM, transport=%s, irqchip=%s",
                 rdma ? "rdma" : "tcp",
                 kvm_irqchip_is_split() ? "split" : "on");
+}
+
+
+void gvm_irq_start(unsigned node)
+{
+    start_links(node, false);
+    gvm_notify_capable =
+        kvm_check_extension(kvm_state, KVM_CAP_GVM_IOEVENTFD) > 0;
+}
+
+void gvm_notify_start(unsigned node)
+{
+    start_links(node, true);
 }
