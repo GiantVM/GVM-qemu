@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "gvm/topology.h"
 #include <linux/kvm.h>
 #include "sysemu/sysemu.h"
 #include "sysemu/runstate.h"
@@ -268,6 +269,17 @@ static void kvm_handle_remote_io(uint16_t port, MemTxAttrs attrs, void *data,
 
 /* ============ 消息处理回调 ============ */
 
+/* Legacy userspace MSI routing accepts physical xAPIC destinations. */
+static int msi_owner(MachineState *ms, MSIMessage msg)
+{
+    CPUState *cpu = cpu_by_arch_id((msg.address >> 12) & 0xff);
+
+    if (!cpu || (unsigned)cpu->cpu_index >= ms->smp.cpus) {
+        return -1;
+    }
+    return gvm_cpu_owner(ms, cpu->cpu_index);
+}
+
 static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *data)
 {
     uint8_t *ptr = data;
@@ -335,10 +347,8 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         MachineState *ms = MACHINE(qdev_get_machine());
         if (hdr->data_len == sizeof(int32_t) + sizeof(message)) {
             memcpy(&message, ptr, sizeof(message));
-            unsigned target = (message.address >> 12) & 0xff;
             if (!(message.address & 4) && !(message.data & 0x700) &&
-                target >= ms->local_cpu_start_index &&
-                target < ms->local_cpu_start_index + ms->local_cpus) {
+                msi_owner(ms, message) == gvm_node_id(ms)) {
                 status = ddev_pci_inject_msi(message);
             }
         }
@@ -595,14 +605,14 @@ void start_io_router(void)
     
     printf("Starting %s router for QEMU %d (total: %d)\n",
            gvm_transport_method(),
-           ms->local_cpu_start_index / ms->local_cpus, ms->qemu_nums);
+           gvm_node_id(ms), ms->qemu_nums);
     
     /* 设置消息处理回调 */
     rdma_router_set_handler(handle_incoming_message);
     rdma_router_set_control_handler(handle_directory_control);
     
     /* 初始化 RDMA 路由器 */
-    int ret = rdma_router_init(ms->local_cpu_start_index / ms->local_cpus,
+    int ret = rdma_router_init(gvm_node_id(ms),
                                ms->qemu_nums,
                                router_hosts,
                                40000);
@@ -619,7 +629,7 @@ void start_io_router(void)
     object_property_add(OBJECT(ms), "ddev-rdma-rpc-spin-ns", "uint64",
                         router_get_rpc_spin_ns, router_set_rpc_spin_ns,
                         NULL, NULL);
-    gvm_private_io_start(ms->local_cpu_start_index / ms->local_cpus,
+    gvm_private_io_start(gvm_node_id(ms),
                          ms->qemu_nums, router_hosts);
     printf("GVM %s router started successfully\n", gvm_transport_method());
 }
@@ -674,7 +684,7 @@ void pio_forwarding(uint16_t port, MemTxAttrs attrs, void *data, int direction,
     if (broadcast) {
         /* 广播到所有其他 QEMU 实例 */
         for (int i = 0; i < ms->qemu_nums; i++) {
-            if (i == ms->local_cpu_start_index / ms->local_cpus) {
+            if (i == gvm_node_id(ms)) {
                 continue;
             }
             
@@ -785,7 +795,7 @@ void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2,uint32_t dest
     /* 发送到所有其他 QEMU 实例（除了目标 CPU 所在的） */
     for (int i = 0; i < ms->qemu_nums; i++) {
         /* The wire ID is an APIC ID and may have topology holes. */
-        if (i == ms->local_cpu_start_index / ms->local_cpus) {
+        if (i == gvm_node_id(ms)) {
             continue;
         }
         else
@@ -818,7 +828,7 @@ void x2apic_forwarding(int cpu_index, __u64 data)
     /* 发送到所有其他 QEMU 实例 */
     for (int i = 0; i < ms->qemu_nums; i++) {
         /* The wire ID is an APIC ID and may have topology holes. */
-        if (i == ms->local_cpu_start_index / ms->local_cpus) {
+        if (i == gvm_node_id(ms)) {
             continue;
         }
         rdma_router_send_request(i, X2APIC, msg_data, data_size, NULL, NULL);
@@ -851,7 +861,7 @@ void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data) 
     /* 发送到所有其他 QEMU 实例 */
     for (int i = 0; i < ms->qemu_nums; i++) {
         /* The wire ID is an APIC ID and may have topology holes. */
-        if (i == ms->local_cpu_start_index / ms->local_cpus) {
+        if (i == gvm_node_id(ms)) {
             continue;
         }
         rdma_router_send_request(i, APIC_BASE, msg_data, data_size, NULL, NULL);
@@ -1016,7 +1026,7 @@ void shutdown_forwarding(void)
     
     /* 广播到所有其他 QEMU 实例 */
     for (int i = 0; i < ms->qemu_nums; i++) {
-        if (i == ms->local_cpu_start_index / ms->local_cpus) {
+        if (i == gvm_node_id(ms)) {
             continue;
         }
         rdma_router_send_request(i, SHUTDOWN, msg_data, data_size, NULL, NULL);
@@ -1040,7 +1050,7 @@ void reset_forwarding(void)
     
     /* 广播到所有其他 QEMU 实例 */
     for (int i = 0; i < ms->qemu_nums; i++) {
-        if (i == ms->local_cpu_start_index / ms->local_cpus) {
+        if (i == gvm_node_id(ms)) {
             continue;
         }
         rdma_router_send_request(i, RESET, msg_data, data_size, NULL, NULL);
@@ -1065,7 +1075,7 @@ void exit_forwarding(void)
     
     /* 广播到所有其他 QEMU 实例 */
     for (int i = 0; i < ms->qemu_nums; i++) {
-        if (i == ms->local_cpu_start_index / ms->local_cpus) {
+        if (i == gvm_node_id(ms)) {
             continue;
         }
         rdma_router_send_request(i, EXIT, msg_data, data_size, NULL, NULL);
@@ -1152,11 +1162,12 @@ static void ddev_send_msi(void *opaque)
 {
     MSIMessage *msg = opaque;
     MachineState *ms = MACHINE(qdev_get_machine());
-    int owner = ((msg->address >> 12) & 0xff) / ms->local_cpus;
+    int owner = msi_owner(ms, *msg);
     int32_t status;
     size_t length = 0;
-    int result = ddev_rpc(owner, DDEV_MSI, msg, sizeof(*msg), &status,
-                          sizeof(status), &length);
+    int result = owner < 0 ? -EINVAL :
+        ddev_rpc(owner, DDEV_MSI, msg, sizeof(*msg), &status,
+                 sizeof(status), &length);
     g_free(msg);
     if (result < 0 || length != sizeof(status) || status < 0) {
         error_report("Distributed device RDMA: remote MSI delivery failed");
@@ -1167,7 +1178,7 @@ static void ddev_send_msi(void *opaque)
 bool ddev_pci_forward_msi(MSIMessage msg, int *status)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
-    unsigned cpu, owner;
+    int owner;
     if (!ddev_pci_userspace_msi()) {
         return false;
     }
@@ -1176,13 +1187,12 @@ bool ddev_pci_forward_msi(MSIMessage msg, int *status)
         *status = -EOPNOTSUPP;
         return true;
     }
-    cpu = (msg.address >> 12) & 0xff;
-    if (cpu >= ms->smp.cpus) {
+    owner = msi_owner(ms, msg);
+    if (owner < 0) {
         *status = -EINVAL;
         return true;
     }
-    owner = cpu / ms->local_cpus;
-    if (owner == ms->local_cpu_start_index / ms->local_cpus) {
+    if (owner == gvm_node_id(ms)) {
         return false;
     }
     /* Queue after the model callback; simultaneous cross-owner MMIO must

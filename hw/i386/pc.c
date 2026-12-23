@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "gvm/topology.h"
 #include "gvm/gvm-transport.h"
 #include "qemu/units.h"
 #include "hw/i386/pc.h"
@@ -841,7 +842,7 @@ void pc_memory_init(PCMachineState *pcms,
     if (machine->shm_path) {
         struct kvm_gvm_shm shared = {
             .fd = gvm_shm_session_fd(),
-            .node = machine->local_cpu_start_index / machine->local_cpus,
+            .node = gvm_node_id(machine),
             .nodes = machine->qemu_nums,
         };
         int ret = kvm_vm_ioctl(kvm_state, KVM_GVM_SHM_ENABLE, &shared);
@@ -856,7 +857,6 @@ void pc_memory_init(PCMachineState *pcms,
         unsigned int node = kvm_gvm_start(machine);
 
         if (machine->gvm_irq_links) {
-            machine->gvm_dma = kvm_check_extension(kvm_state, KVM_CAP_GVM_DMA) > 0;
             gvm_irq_start(node);
         }
         gvm_tsc_start(node, cpu->env.tsc_khz);

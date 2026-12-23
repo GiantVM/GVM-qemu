@@ -2705,10 +2705,11 @@ static int kvm_init(MachineState *ms)
         goto err;
     }
 
-#if defined(CONFIG_GVM) && defined(TARGET_I386)
+#ifdef CONFIG_GVM
     if (local_cpus > 0 && local_cpus < ms->smp.cpus) {
         ms->gvm_irq_links = !shm_path &&
             kvm_check_extension(s, KVM_CAP_GVM_IRQ_LINKS) > 0;
+#ifdef TARGET_I386
         if (!s->kernel_irqchip_allowed) {
             error_report("GiantVM requires an in-kernel LAPIC");
             return -EINVAL;
@@ -2720,6 +2721,7 @@ static int kvm_init(MachineState *ms)
             }
             s->kernel_irqchip_split = ON_OFF_AUTO_ON;
         }
+#endif
     }
 #endif
     if (s->kernel_irqchip_split == ON_OFF_AUTO_AUTO) {

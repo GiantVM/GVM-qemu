@@ -1,12 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Hand one independent, ordered control stream per peer to KVM. */
 #include "qemu/osdep.h"
+#include "gvm/topology.h"
 #include "qemu/error-report.h"
 #include "sysemu/kvm.h"
 #include "hw/boards.h"
-#ifdef TARGET_I386
-#include "hw/i386/x86.h"
-#endif
 #include "gvm/interrupt-router.h"
 #include "gvm/gvm-transport.h"
 #include <linux/kvm.h>
@@ -65,13 +63,7 @@ static void start_links(unsigned node, bool notify)
     for (unsigned i = 0; i < n; i++) {
         fds[i] = -1;
     }
-    for (unsigned i = 0; i < ms->smp.cpus; i++) {
-#ifdef TARGET_I386
-        ids[i] = x86_cpu_apic_id_from_index(X86_MACHINE(ms), i);
-#else
-        ids[i] = i;
-#endif
-    }
+    gvm_cpu_ids(ms, ids);
     for (unsigned i = 0; i < n; i++) {
         IrqHello peer;
         struct sockaddr_in addr;

@@ -29,6 +29,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "gvm/topology.h"
 #ifdef CONFIG_GVM
 #include "gvm/gvm-transport.h"
 #endif
@@ -2115,8 +2116,6 @@ static void machvirt_init(MachineState *machine)
         }
         /* The distributed VGIC mirrors SPIs, not ITS translation tables. */
         vms->its = false;
-        machine->gvm_irq_links =
-            kvm_check_extension(kvm_state, KVM_CAP_GVM_IRQ_LINKS) > 0;
         if (!machine->gvm_irq_links) {
             error_report("GiantVM ARM requires kernel IRQ routing");
             exit(EXIT_FAILURE);
@@ -2127,7 +2126,6 @@ static void machvirt_init(MachineState *machine)
             error_report("GiantVM ARM CPU placement failed: %s", strerror(-ret));
             exit(EXIT_FAILURE);
         }
-        machine->gvm_dma = kvm_check_extension(kvm_state, KVM_CAP_GVM_DMA) > 0;
     }
 #endif
     possible_cpus = mc->possible_cpu_arch_ids(machine);
@@ -2266,9 +2264,8 @@ static void machvirt_init(MachineState *machine)
         cs = CPU(cpuobj);
         cs->cpu_index = n;
 #ifdef CONFIG_GVM
-        if (n < machine->local_cpu_start_index ||
-            n >= machine->local_cpu_start_index + machine->local_cpus) {
-            cs->local = false;
+        gvm_cpu_place(machine, cs, n);
+        if (!cs->local) {
             object_property_set_bool(cpuobj, "start-powered-off", true,
                                      &error_abort);
         }
@@ -2374,7 +2371,7 @@ static void machvirt_init(MachineState *machine)
     create_gic(vms, sysmem);
 #if defined(CONFIG_GVM) && defined(TARGET_AARCH64)
     if (machine->gvm_irq_links) {
-        gvm_irq_start(machine->local_cpu_start_index / machine->local_cpus);
+        gvm_irq_start(gvm_node_id(machine));
     }
 #endif
 

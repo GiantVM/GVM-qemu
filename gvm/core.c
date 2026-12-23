@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
+#include "gvm/topology.h"
 #include "qemu/error-report.h"
 #include "hw/boards.h"
 #include "sysemu/kvm.h"
@@ -26,7 +27,7 @@ bool kvm_gvm_supported(bool shm, bool tcp)
 
 unsigned int kvm_gvm_start(MachineState *machine)
 {
-    unsigned int node = machine->local_cpu_start_index / machine->local_cpus;
+    unsigned int node = gvm_node_id(machine);
     struct kvm_dsm_params params = { 0 };
 
     params.dsm_index = node;
@@ -51,5 +52,7 @@ unsigned int kvm_gvm_start(MachineState *machine)
         error_report("Enable kernel DSM failed: %s", strerror(-ret));
         exit(EXIT_FAILURE);
     }
+    machine->gvm_dma = machine->gvm_irq_links &&
+        kvm_check_extension(kvm_state, KVM_CAP_GVM_DMA) > 0;
     return node;
 }

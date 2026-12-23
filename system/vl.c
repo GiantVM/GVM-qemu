@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "gvm/topology.h"
 #include "gvm/gvm-transport.h"
 #include "hw/pci/distributed-device.h"
 #include "qemu/help-texts.h"
@@ -2815,30 +2816,8 @@ static void gvm_select_transport(const char *method)
     gvm_method = method;
 }
 
-/* Only infer sockets for a bare -smp N. Explicit topology takes priority. */
-static void gvm_default_sockets(QDict *opts)
-{
-    QDict *smp = qobject_to(QDict, qdict_get(opts, "smp"));
-    const char *count;
-    unsigned cpus;
-
-    if (shm_path || local_cpus <= 0 || !smp || qdict_size(smp) != 1 ||
-        !QTAILQ_EMPTY(&qemu_numa_opts.head)) {
-        return;
-    }
-    count = qdict_get_try_str(smp, "cpus");
-    if (count && !qemu_strtoui(count, NULL, 0, &cpus) &&
-        cpus > local_cpus && !(cpus % local_cpus)) {
-        g_autofree char *sockets = g_strdup_printf("%u", cpus / local_cpus);
-
-        qdict_put_str(smp, "sockets", sockets);
-    }
-}
-
 static void qemu_init_distributed(MachineState *ms)
 {
-    uint32_t hosts;
-
     smp_cpus = ms->smp.cpus;
     if (local_cpus == -1) {
         if (gvm_method || shm_path) {
@@ -2851,24 +2830,8 @@ static void qemu_init_distributed(MachineState *ms)
         ms->qemu_nums = 1;
         return;
     }
-    if (local_cpus <= 0 || local_cpus > smp_cpus ||
-        smp_cpus % local_cpus || local_cpu_start_index < 0 ||
-        local_cpu_start_index > smp_cpus - local_cpus ||
-        local_cpu_start_index % local_cpus) {
-        error_report("-local-cpu requires equal, aligned CPU groups within -smp");
-        exit(EXIT_FAILURE);
-    }
-    ms->local_cpus = local_cpus;
-    ms->local_cpu_start_index = local_cpu_start_index;
-    ms->cluster_iplist = cluster_iplist;
-    ms->qemu_nums = smp_cpus / local_cpus;
+    gvm_topology_init(ms, local_cpus, local_cpu_start_index, cluster_iplist);
     ms->shm_path = shm_path;
-    get_cluster_iplist(&hosts);
-    if (hosts != ms->qemu_nums) {
-        error_report("-local-cpu requires one address per CPU group (%d)",
-                     ms->qemu_nums);
-        exit(EXIT_FAILURE);
-    }
     if (shm_path) {
         gvm_select_transport("shm");
     }
@@ -2896,7 +2859,7 @@ static void qemu_init_distributed(MachineState *ms)
         exit(EXIT_FAILURE);
     }
     if (shm_path) {
-        gvm_shm_init(shm_path, local_cpu_start_index / local_cpus,
+        gvm_shm_init(shm_path, gvm_node_id(ms),
                      ms->qemu_nums, ms->ram_size, smp_cpus, local_cpus);
     }
 }
@@ -3895,7 +3858,9 @@ void qemu_init(int argc, char **argv)
 
     qemu_apply_legacy_machine_options(machine_opts_dict);
 #ifdef CONFIG_GVM
-    gvm_default_sockets(machine_opts_dict);
+    if (!shm_path && QTAILQ_EMPTY(&qemu_numa_opts.head)) {
+        gvm_default_sockets(machine_opts_dict, local_cpus);
+    }
 #endif
     qemu_apply_machine_options(machine_opts_dict);
     qobject_unref(machine_opts_dict);

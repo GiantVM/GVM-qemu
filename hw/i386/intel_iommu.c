@@ -20,6 +20,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "gvm/topology.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qapi/error.h"
@@ -4691,7 +4692,7 @@ static void vtd_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion(
         get_system_memory(),
         ddev_iommu_enabled() ?
-            ddev_iommu_address(ms->local_cpu_start_index / ms->local_cpus) :
+            ddev_iommu_address(gvm_node_id(ms)) :
             Q35_HOST_BRIDGE_IOMMU_ADDR, &s->csrmem);
     if (ddev_iommu_enabled()) {
         ddev_iommu_register();

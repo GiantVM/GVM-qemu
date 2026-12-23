@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "gvm/topology.h"
 #include "qemu/cutils.h"
 #include "qemu/atomic.h"
 #include "qemu/rcu.h"
@@ -194,7 +195,7 @@ int ddev_pci_select(PCIDevice *dev)
     if (dev->ddev_aggregate) {
         MachineState *ms = MACHINE(qdev_get_machine());
 
-        return ms->local_cpu_start_index / ms->local_cpus;
+        return gvm_node_id(ms);
     }
     return -1;
 }
@@ -959,7 +960,7 @@ void ddev_pci_prepare(void)
                              get_local_bar_route, set_local_bar_route);
     object_property_add_bool(OBJECT(ms), "ddev-bar-miss-index",
                              get_bar_miss_index, set_bar_miss_index);
-    local_node = ms->local_cpu_start_index / ms->local_cpus;
+    local_node = gvm_node_id(ms);
     node_count = ms->qemu_nums;
     if (local_node >= node_count) {
         fatal_error("invalid local node");
