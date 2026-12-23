@@ -2102,6 +2102,25 @@ static void machvirt_init(MachineState *machine)
     unsigned int smp_cpus = machine->smp.cpus;
     unsigned int max_cpus = machine->smp.max_cpus;
 
+#if defined(CONFIG_GVM) && defined(TARGET_AARCH64)
+    if (machine->local_cpus != machine->smp.cpus) {
+        uint32_t count = machine->local_cpus;
+        int ret;
+
+        if (vms->gic_version == VIRT_GIC_VERSION_NOSEL) {
+            vms->gic_version = VIRT_GIC_VERSION_3;
+        }
+        /* The distributed VGIC mirrors SPIs, not ITS translation tables. */
+        vms->its = false;
+        kvm_gvm_start(machine);
+        ret = kvm_vm_ioctl(kvm_state, KVM_GVM_ARM_LOCAL_CPUS, &count);
+        if (ret < 0) {
+            error_report("GiantVM ARM CPU placement failed: %s", strerror(-ret));
+            exit(EXIT_FAILURE);
+        }
+        machine->gvm_dma = kvm_check_extension(kvm_state, KVM_CAP_GVM_DMA) > 0;
+    }
+#endif
     possible_cpus = mc->possible_cpu_arch_ids(machine);
 
     /*
@@ -2132,6 +2151,13 @@ static void machvirt_init(MachineState *machine)
      * KVM is not available yet
      */
     finalize_gic_version(vms);
+#ifdef CONFIG_GVM
+    if (machine->local_cpus != machine->smp.cpus &&
+        (vms->gic_version != VIRT_GIC_VERSION_3 || !kvm_irqchip_in_kernel())) {
+        error_report("GiantVM needs an in-kernel GICv3");
+        exit(EXIT_FAILURE);
+    }
+#endif
 
     if (vms->secure) {
         /*
@@ -2230,6 +2256,14 @@ static void machvirt_init(MachineState *machine)
 
         cs = CPU(cpuobj);
         cs->cpu_index = n;
+#ifdef CONFIG_GVM
+        if (n < machine->local_cpu_start_index ||
+            n >= machine->local_cpu_start_index + machine->local_cpus) {
+            cs->local = false;
+            object_property_set_bool(cpuobj, "start-powered-off", true,
+                                     &error_abort);
+        }
+#endif
 
         numa_cpu_pre_plug(&possible_cpus->cpus[cs->cpu_index], DEVICE(cpuobj),
                           &error_fatal);

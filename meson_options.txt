@@ -197,7 +197,7 @@ option('rbd', type : 'feature', value : 'auto',
 option('opengl', type : 'feature', value : 'auto',
        description: 'OpenGL support')
 option('gvm', type : 'feature', value : 'disabled',
-       description: 'GiantVM distributed x86 virtual machines')
+       description: 'GiantVM distributed x86_64 and AArch64 virtual machines')
 option('rdma', type : 'feature', value : 'auto',
        description: 'Enable RDMA-based migration')
 option('gtk', type : 'feature', value : 'auto',

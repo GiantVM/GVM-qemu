@@ -21,7 +21,7 @@ SRST
 ``-gvm-transport tcp|rdma|shm``
     Select the same transport on all nodes of a distributed VM. Requires
     ``-local-cpu``. TCP and RDMA select the corresponding KVM DSM backend.
-    SHM requires ``-shm-path`` and does not enable network DSM. Without
+    On x86_64, SHM requires ``-shm-path`` and does not enable network DSM. Without
     an explicit transport, ``-shm-path`` implies SHM, otherwise RDMA is used.
     Conflicting selections are rejected. Omit these options for a regular VM.
 ERST
@@ -47,6 +47,12 @@ SRST
     socket per group. Explicit ``-numa`` nodes override automatic placement,
     and explicit CPU topology is preserved. Same-host SHM keeps the normal
     machine defaults.
+
+    On AArch64 use the ``virt`` machine, 4 KiB host pages and an in-kernel
+    GICv3. Distributed mode defaults to GICv3 and disables ITS. Both hosts
+    must use the same CPU model, guest image and ordered IP list. Set
+    ``-gvm-transport tcp`` or ``-gvm-transport rdma`` on both hosts.
+    Shared-memory transport is currently available only on x86_64.
 ERST
 
 

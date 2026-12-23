@@ -20,6 +20,7 @@
 #include "qemu/accel.h"
 #include "qom/object.h"
 
+unsigned int kvm_gvm_start(MachineState *machine);
 bool kvm_gvm_supported(bool shm, bool tcp);
 
 #ifdef COMPILING_PER_TARGET
