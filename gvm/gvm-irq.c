@@ -45,7 +45,7 @@ static void start_links(unsigned node, bool notify)
         kvm_irqchip_is_split(),
     };
 #ifdef TARGET_AARCH64
-    hello.version ^= 0x180000;
+    hello.version ^= 0x380000;
 #endif
     /* Both kernels must agree on the ordered APIC-base message. */
     if (kvm_check_extension(kvm_state, KVM_CAP_GVM_IRQ_APIC_BASE) > 0) {

@@ -3,8 +3,8 @@ if gvm
                       'interrupt-router.c'), rdma)
   specific_ss.add(files('core.c', 'dma.c', 'gvm-private-io.c', 'gvm-irq.c'), rdma)
   specific_ss.add(when: ['TARGET_AARCH64', 'CONFIG_KVM'],
-                  if_true: files('../target/arm/gvm/timer.c'))
-  specific_ss.add(when: 'CONFIG_I386', if_true: files('../target/i386/gvm/gvm-tsc.c'))
+                  if_true: files('clock/sync.c', '../target/arm/gvm/timer.c'))
+  specific_ss.add(when: 'CONFIG_I386', if_true: files('clock/sync.c', '../target/i386/gvm/gvm-tsc.c'))
 else
   system_ss.add(files('interrupt-router-stub.c'))
 endif

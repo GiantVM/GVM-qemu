@@ -19,14 +19,6 @@ struct HwsContext {
 };
 static __thread struct HwsContext hws;
 
-static uint64_t cycles(void)
-{
-    uint32_t lo, hi;
-
-    asm volatile("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi) :: "memory");
-    return ((uint64_t)hi << 32) | lo;
-}
-
 static uint64_t hws_monotonic_ns(void)
 {
     struct timespec t;
@@ -45,7 +37,7 @@ static void hws_map_sample(void)
 {
     uint64_t best = UINT64_MAX, bc = 0, bn = 0;
     for (int i = 0; i < 16; i++) {
-        uint64_t a = cycles(), c = hws_cycles(), b = cycles();
+        uint64_t a = gvm_clock_read(), c = hws_cycles(), b = gvm_clock_read();
         if (c && b - a < best) {
             best = b - a; bc = c; bn = a + (b - a) / 2;
         }
@@ -170,7 +162,7 @@ static int hws_poll(uint64_t *ts, struct hws_msg *m, uint64_t timeout_ns)
             ibv_end_poll(hws.cq);
             return -1;
         }
-        *ts = hws.sw ? cycles() : ibv_wc_read_completion_ts(hws.cq);
+        *ts = hws.sw ? gvm_clock_read() : ibv_wc_read_completion_ts(hws.cq);
         if (id >> 63) {
             ibv_end_poll(hws.cq);
             return 1;

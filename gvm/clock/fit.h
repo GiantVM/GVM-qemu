@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
 #include <math.h>
-#include <linux/kvm.h>
+typedef struct GvmClockSample {
+    uint64_t local_ticks, guest_ticks;
+    int32_t rate_ppb;
+} GvmClockSample;
+
 
 typedef struct ClockPoint {
     uint64_t local, remote;
@@ -9,11 +13,16 @@ typedef struct ClockPoint {
 
 /* Fit remote-local against local cycles, subtracting a nearby origin
  * before converting to double. Do not chase individual network samples. */
-static inline bool gvm_tsc_fit(const ClockPoint *p, int n, uint64_t epoch,
-                               uint32_t khz, struct kvm_gvm_tsc *sample)
+static inline bool gvm_clock_fit(const ClockPoint *p, int n, uint64_t epoch,
+                               GvmClockSample *sample)
 {
     double x = 0, y = 0, xx = 0, xy = 0, slope;
-    ClockPoint base = p[n - 1];
+    ClockPoint base;
+
+    if (n < 2) {
+        return false;
+    }
+    base = p[n - 1];
 
     for (int i = 0; i < n; i++) {
         double dx = (int64_t)(p[i].local - base.local);
@@ -31,9 +40,8 @@ static inline bool gvm_tsc_fit(const ClockPoint *p, int n, uint64_t epoch,
     if (!(fabs(slope) <= 0.0002)) {
         return false;
     }
-    sample->host_tsc = base.local;
-    sample->guest_tsc = base.remote - epoch + (int64_t)((y - slope * x) / n);
+    sample->local_ticks = base.local;
+    sample->guest_ticks = base.remote - epoch + (int64_t)((y - slope * x) / n);
     sample->rate_ppb = slope * 1e9;
-    sample->khz = khz;
     return true;
 }
