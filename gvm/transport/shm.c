@@ -5,7 +5,7 @@
 #include "qemu/atomic.h"
 #include "qemu/error-report.h"
 #include "qemu/cutils.h"
-#include "gvm-shm.h"
+#include "shm.h"
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
@@ -184,8 +184,6 @@ void *gvm_shm_map_ram(const char *name, uint64_t size)
     ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, ram_offset);
     close(fd);
     if (ptr != MAP_FAILED) {
-        fprintf(stderr, "GVM SHM RAM: node=%u name=%s offset=%" PRIu64
-                        " size=%" PRIu64 "\n", local_node, name, ram_offset, size);
         ram_offset += size;
     }
     return ptr;

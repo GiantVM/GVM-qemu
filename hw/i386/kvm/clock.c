@@ -25,9 +25,9 @@
 #include "hw/i386/kvm/clock.h"
 #include "hw/qdev-properties.h"
 #include "qapi/error.h"
-#include "gvm/interrupt-router.h"
+#include "gvm/router.h"
 #ifdef CONFIG_GVM
-#include "gvm/gvm-transport.h"
+#include "gvm/transport/transport.h"
 #endif
 
 #include <linux/kvm.h>

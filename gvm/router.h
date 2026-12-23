@@ -1,5 +1,5 @@
-#ifndef INTERRUPT_ROUTER_H
-#define INTERRUPT_ROUTER_H
+#ifndef GVM_ROUTER_H
+#define GVM_ROUTER_H
 
 #include "qemu/thread.h"
 #include "exec/memattrs.h"
@@ -29,4 +29,4 @@ void kvmclock_fetching(uint64_t *kvmclock);
 
 void disconnect_io_router(void);
 
-#endif /* INTERRUPT_ROUTER_H */
+#endif /* GVM_ROUTER_H */

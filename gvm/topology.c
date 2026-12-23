@@ -7,7 +7,7 @@
 #include "qapi/qmp/qdict.h"
 #include "sysemu/numa.h"
 #include "gvm/topology.h"
-#include "gvm/interrupt-router.h"
+#include "gvm/router.h"
 
 /* Only infer sockets for a bare -smp N. Explicit topology takes priority. */
 void gvm_default_sockets(QDict *opts, int local_cpus)

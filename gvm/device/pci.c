@@ -1,5 +1,5 @@
 /*
- * Distributed devices: owner-based PCI aggregation over the GVM RDMA router.
+ * Distributed devices: owner-based PCI aggregation over the GVM RPC router.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -24,9 +24,8 @@
 #include "hw/pci/pci-internal.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
-#include "gvm/interrupt-router.h"
-#include "gvm/rdma-gvm.h"
-#include "gvm/gvm-transport.h"
+#include "gvm/router.h"
+#include "gvm/transport/transport.h"
 #include <linux/kvm.h>
 
 #define TYPE_DDEV_REMOTE_PCI "ddev-remote-pci"
@@ -165,8 +164,10 @@ bool ddev_pci_enabled(void)
  */
 bool ddev_pci_userspace_msi(void)
 {
-    return ddev_pci_enabled() &&
-           !MACHINE(qdev_get_machine())->gvm_irq_links;
+    MachineState *ms = MACHINE(qdev_get_machine());
+
+    /* Chipset devices can target remote CPUs even with no exported PCI devices. */
+    return ms->qemu_nums > 1 && !ms->gvm_irq_links;
 }
 
 /*
@@ -642,7 +643,7 @@ static void directory_read(unsigned owner, unsigned offset,
                 g_usleep(1000000);
             }
         }
-        fatal_error("RDMA directory unavailable; aggregate must stop");
+        fatal_error("PCI directory unavailable; aggregate must stop");
     }
 }
 

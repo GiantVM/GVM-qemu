@@ -5,8 +5,8 @@
 #include "qemu/error-report.h"
 #include "sysemu/kvm.h"
 #include "hw/boards.h"
-#include "gvm/interrupt-router.h"
-#include "gvm/gvm-transport.h"
+#include "gvm/router.h"
+#include "gvm/transport/transport.h"
 #include <linux/kvm.h>
 
 #define IRQ_PORT 47853

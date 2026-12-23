@@ -28,7 +28,7 @@
 #include "sysemu/runstate.h"
 #ifdef CONFIG_GVM
 #include "sysemu/runstate-action.h"
-#include "gvm/gvm-transport.h"
+#include "gvm/transport/transport.h"
 #endif
 #include "kvm_arm.h"
 #include "gicv3_internal.h"

@@ -3,7 +3,7 @@
 #include "qemu/error-report.h"
 #include "sysemu/kvm.h"
 #include "gvm/clock/clock.h"
-#include "gvm/gvm-transport.h"
+#include "gvm/transport/transport.h"
 
 bool gvm_tsc_active;
 

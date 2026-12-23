@@ -19,9 +19,9 @@
 #include "sysemu/hostmem.h"
 #include "sysemu/kvm.h"
 #include "migration/blocker.h"
-#include "gvm-private-io.h"
-#include "gvm/gvm-transport.h"
-#include "gvm/interrupt-router.h"
+#include "private-io.h"
+#include "gvm/transport/transport.h"
+#include "gvm/router.h"
 #include <linux/kvm.h>
 #include <rdma/rdma_cma.h>
 #include <infiniband/verbs.h>

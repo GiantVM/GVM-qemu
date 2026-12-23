@@ -18,8 +18,8 @@
  */
 
 #include "qemu/osdep.h"
-#include "gvm/gvm-shm.h"
-#include "gvm/dma.h"
+#include "gvm/transport/shm.h"
+#include "gvm/device/dma.h"
 #include "exec/page-vary.h"
 #include "qapi/error.h"
 

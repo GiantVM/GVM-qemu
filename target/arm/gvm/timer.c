@@ -5,7 +5,7 @@
 #include "sysemu/kvm.h"
 #include "sysemu/runstate.h"
 #include "hw/core/cpu.h"
-#include "gvm/gvm-transport.h"
+#include "gvm/transport/transport.h"
 #include "gvm/clock/clock.h"
 
 static uint64_t frequency;

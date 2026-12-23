@@ -5,8 +5,8 @@
 #include "verbs.h"
 #include "qemu/error-report.h"
 #include "qemu/thread.h"
-#include "gvm/interrupt-router.h"
-#include "gvm/gvm-transport.h"
+#include "gvm/router.h"
+#include "gvm/transport/transport.h"
 #include <rdma/rdma_cma.h>
 
 #define CLOCK_PORT 47852

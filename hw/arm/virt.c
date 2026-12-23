@@ -31,7 +31,7 @@
 #include "qemu/osdep.h"
 #include "gvm/topology.h"
 #ifdef CONFIG_GVM
-#include "gvm/gvm-transport.h"
+#include "gvm/transport/transport.h"
 #endif
 #include "qemu/datadir.h"
 #include "qemu/units.h"

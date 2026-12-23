@@ -1,8 +1,8 @@
 pci_ss = ss.source_set()
 if gvm
-  pci_ss.add(files('../../gvm/distributed-device.c'))
+  pci_ss.add(files('../../gvm/device/pci.c'))
 else
-  pci_ss.add(files('../../gvm/distributed-device-stub.c'))
+  pci_ss.add(files('../../gvm/device/pci-stub.c'))
 endif
 pci_ss.add(files(
   'msi.c',

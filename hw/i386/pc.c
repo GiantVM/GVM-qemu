@@ -24,7 +24,7 @@
 
 #include "qemu/osdep.h"
 #include "gvm/topology.h"
-#include "gvm/gvm-transport.h"
+#include "gvm/transport/transport.h"
 #include "qemu/units.h"
 #include "hw/i386/pc.h"
 #include "hw/char/serial.h"
@@ -65,7 +65,7 @@
 #include "e820_memory_layout.h"
 #include "trace.h"
 #include "sev.h"
-#include "gvm/interrupt-router.h"
+#include "gvm/router.h"
 #include "exec/ramblock.h"
 #include CONFIG_DEVICES
 

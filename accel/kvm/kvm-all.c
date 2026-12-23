@@ -53,8 +53,8 @@
 #include "hw/boards.h"
 #include "sysemu/stats.h"
 #include "hw/core/cpu.h"
-#include "gvm/interrupt-router.h"
-#include "gvm/gvm-transport.h"
+#include "gvm/router.h"
+#include "gvm/transport/transport.h"
 
 /* This check must be after config-host.h is included */
 #ifdef CONFIG_EVENTFD

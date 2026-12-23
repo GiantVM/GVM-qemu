@@ -7,7 +7,7 @@
 #include "exec/page-vary.h"
 #include "hw/boards.h"
 #include "sysemu/kvm.h"
-#include "gvm/dma.h"
+#include "gvm/device/dma.h"
 
 /* Direct RAM pointers are not coherent across RDMA DSM replicas. */
 bool dsm_ram_access(void)

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef GVM_TRANSPORT_H
 #define GVM_TRANSPORT_H
-#include "gvm-shm.h"
+#include "shm.h"
 /* Selected once by -gvm-transport tcp|rdma|shm, shared by all GVM channels. */
 /* Framed backend: TCP sockets or shared-memory queues. */
 extern bool gvm_transport_tcp;
