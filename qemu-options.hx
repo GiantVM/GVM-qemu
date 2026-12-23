@@ -13,13 +13,6 @@ DEFHEADING(Standard options:)
 HXCOMM add distributed QEMU option
 
 #ifdef CONFIG_GVM
-DEF("debug", 0, QEMU_OPTION_debug, 
-    "-debug     show debug log\n", QEMU_ARCH_ALL)
-SRST
-``-debug``
-    show debug log
-ERST
-
 DEF("gvm-transport", HAS_ARG, QEMU_OPTION_gvm_transport,
     "-gvm-transport tcp|rdma|shm\n"
     "                select GiantVM transport for this VM (default rdma)\n",
@@ -30,17 +23,15 @@ SRST
     ``-local-cpu``. TCP and RDMA select the corresponding KVM DSM backend.
     SHM requires ``-shm-path`` and does not enable network DSM. Without
     an explicit transport, ``-shm-path`` implies SHM, otherwise RDMA is used.
-    The older ``-local-cpu method=...`` spelling is also accepted. Conflicting
-    selections are rejected. Omit these options for a regular VM.
+    Conflicting selections are rejected. Omit these options for a regular VM.
 ERST
 
 DEF("local-cpu", HAS_ARG, QEMU_OPTION_local_cpu,
     "-local-cpu [cpus=]n[,start=start][,iplist=\"ip1[ ip2]...\"]\n"
     "                set local group size; TCP and RDMA default to one NUMA node per group\n"
     "                start= the start index of local CPUs\n"
-    "                iplist= ip of each node hosting the distributed VM\n"
-    "                method= is an alias for -gvm-transport\n",
-        QEMU_ARCH_ALL)
+    "                iplist= ip of each node hosting the distributed VM\n",
+    QEMU_ARCH_ALL)
 SRST
 ``-local-cpu [cpus=]n[,start=start][,iplist=\"ip1[ ip2]...\"]``
     Enable the distributed QEMU feature. CPUs are divided into two groups, local

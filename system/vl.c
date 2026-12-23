@@ -248,9 +248,6 @@ static QemuOptsList qemu_local_cpu_opts = {
         }, {
             .name = "iplist",
             .type = QEMU_OPT_STRING,
-        }, {
-            .name = "method",
-            .type = QEMU_OPT_STRING,
         },
         { /*end of list */ }
     },
@@ -2891,7 +2888,7 @@ static void qemu_init_distributed(MachineState *ms)
         exit(EXIT_FAILURE);
     }
     if (!kvm_gvm_supported(shm_path != NULL, gvm_transport_tcp)) {
-        error_report("-local-cpu: KVM does not support GiantVM method=%s",
+        error_report("-local-cpu: KVM does not support GiantVM transport %s",
                      gvm_transport_method());
         exit(EXIT_FAILURE);
     }
@@ -3773,13 +3770,9 @@ void qemu_init(int argc, char **argv)
                     exit(1);
                 }
                 {
-                    const char *method = qemu_opt_get(opts, "method");
                     uint64_t count = qemu_opt_get_number(opts, "cpus", 1);
                     uint64_t start = qemu_opt_get_number(opts, "start", 0);
 
-                    if (method) {
-                        gvm_select_transport(method);
-                    }
                     if (!count || count > INT_MAX || start > INT_MAX) {
                         error_report("invalid -local-cpu cpus or start");
                         exit(EXIT_FAILURE);
@@ -3795,9 +3788,6 @@ void qemu_init(int argc, char **argv)
                 break;
             case QEMU_OPTION_shm_path:
                 shm_path = optarg;
-                break;
-            case QEMU_OPTION_debug:
-                /* Need to do: debug */
                 break;
 #endif
 #if defined(CONFIG_POSIX)
