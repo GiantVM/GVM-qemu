@@ -8,8 +8,8 @@
  * long-baseline rate fit): CLOCK_MONOTONIC on the master (= QEMU_CLOCK_REALTIME, the master reference),
  * CLOCK_MONOTONIC_RAW on the client (= hpet_local_raw_ns).  The minimum-delay exchange of a burst gives one
  * (client raw ns, master ns) pair that hpet_local_calibrate() uses instead of the midpoint of the software
- * RPC probe, whose error is the asymmetry of the RPC round trip.  Calibration only: guest readers and the
- * PV-time publication are unchanged.  If the NIC lacks completion timestamps, the threads are not started and
+ * RPC probe, whose error is the asymmetry of the RPC round trip. This only calibrates the standard HPET counter.
+ * If the NIC lacks completion timestamps, the threads are not started and
  * the software calibration is used.  Bootstrap (master QPN/LID) uses one TCP connection to the master's
  * cluster IP, GVM_HPET_HWSYNC_PORT (default 47610).  The threads busy-poll; pin them with
  * GVM_HPET_HWSYNC_CPU. */

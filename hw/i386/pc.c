@@ -846,7 +846,7 @@ void pc_memory_init(PCMachineState *pcms,
         };
         int ret = kvm_vm_ioctl(kvm_state, KVM_GVM_SHM_ENABLE, &shared);
         if (ret < 0) {
-            error_report("Enable shared-memory CPU/time coordination: %s",
+            error_report("Enable shared-memory CPU coordination: %s",
                          strerror(-ret));
             exit(EXIT_FAILURE);
         }

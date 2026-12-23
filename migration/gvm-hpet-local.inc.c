@@ -2,15 +2,9 @@
  * Host-private state: never guest RAM/DSM. SYNC and CHECK use a dedicated
  * connection; counter reads do not acquire its locks or send messages.
  */
-static int hpet_pv_start(void);
-static void hpet_pv_invalidate(void);
-static void hpet_pv_stop(void);
-static void hpet_data_prepare(void);
-static void hpet_data_commit(void);
 #define HPET_LOCAL_HELLO 0x7ff1
 #define HPET_LOCAL_SYNC 0x7ff2
 #define HPET_LOCAL_CONTROL 0x7ff3
-#define HPET_LOCAL_TIME_DATA 0x7ff4
 typedef struct HpetLocalControl {
     uint64_t generation, host_ns, counter_ns, running, prepare;
 } HpetLocalControl;
@@ -123,54 +117,6 @@ static uint64_t hpet_local_muldiv(uint64_t a, uint64_t b, uint64_t c)
 {
     return (unsigned __int128)a * b / c;
 }
-/* Mirror of the last PV HPET publication. The guest falls back to the MMIO
- * counter when a PV read fails; answering that read from the same slewed
- * function as the PV page (not the unslewed reference) keeps the guest's
- * counter monotonic across the fallback. Writers are the PV publisher. */
-static pthread_mutex_t hpet_pv_snap_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t hpet_pv_snap_seq;
-static struct kvm_gvm_pvtime hpet_pv_snap;
-static void hpet_pv_snap_set(const struct kvm_gvm_pvtime *p)
-{
-    pthread_mutex_lock(&hpet_pv_snap_lock);
-    qatomic_set(&hpet_pv_snap_seq, hpet_pv_snap_seq + 1);
-    smp_wmb();
-    if (p) {
-        hpet_pv_snap = *p;
-    } else {
-        hpet_pv_snap.valid = 0;
-    }
-    smp_wmb();
-    qatomic_store_release(&hpet_pv_snap_seq, hpet_pv_snap_seq + 1);
-    pthread_mutex_unlock(&hpet_pv_snap_lock);
-}
-static bool hpet_pv_snap_counter(uint64_t generation, uint64_t *counter)
-{
-    for (;;) {
-        uint64_t seq = qatomic_load_acquire(&hpet_pv_snap_seq);
-        struct kvm_gvm_pvtime p;
-        uint32_t lo, hi;
-        uint64_t tsc;
-        if (seq & 1) {
-            cpu_relax();
-            continue;
-        }
-        p = hpet_pv_snap;
-        asm volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-        tsc = ((uint64_t)hi << 32) | lo;
-        smp_rmb();
-        if (qatomic_read(&hpet_pv_snap_seq) != seq) {
-            continue;
-        }
-        if (!p.valid || p.generation != generation || !p.period_ns) {
-            return false;
-        }
-        /* Same formula as the guest PV reader (host TSC = guest TSC - offset). */
-        *counter = (p.ns_base + hpet_local_muldiv(tsc > p.tsc_base ? tsc - p.tsc_base : 0,
-                                                  p.mult, 1ULL << 32)) / p.period_ns;
-        return true;
-    }
-}
 static uint64_t hpet_local_master_at(const HpetLocalModel *v, uint64_t raw)
 {
     if (raw >= v->raw_ns) {
@@ -188,95 +134,6 @@ static uint64_t hpet_local_counter_at(const HpetLocalModel *v, uint64_t raw)
     return ns > 0 ? ns : 0;
 }
 
-static bool __attribute__((noinline)) gvm_hpet_local_counter_read(uint64_t *counter);
-/* Host-local copy of the committed time-page data. The guest falls back to the
- * MMIO time registers when a time-page read fails during a publication; answer
- * them here from the same committed tuple and the live (PV-mirrored) counter,
- * i.e. the value the page itself yields, instead of a value frozen at the last
- * snapshot publication or a forwarded read from the master. */
-static pthread_mutex_t hpet_tcache_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t hpet_tcache_seq;
-static bool hpet_tcache_valid;
-static struct kvm_gvm_time_data hpet_tcache;
-static void hpet_tcache_set(const struct kvm_gvm_time_data *p)
-{
-    pthread_mutex_lock(&hpet_tcache_lock);
-    qatomic_set(&hpet_tcache_seq, hpet_tcache_seq + 1);
-    smp_wmb();
-    hpet_tcache = *p;
-    hpet_tcache_valid = true;
-    smp_wmb();
-    qatomic_store_release(&hpet_tcache_seq, hpet_tcache_seq + 1);
-    pthread_mutex_unlock(&hpet_tcache_lock);
-}
-/* Same arithmetic as the guest's time-page reader (hpet_time_page_mono). */
-static bool hpet_tcache_mono(const struct kvm_gvm_time_data *v, uint64_t counter,
-                             uint64_t *ns)
-{
-    const uint64_t *p = (const uint64_t *)v->timekeeper;
-    unsigned shift = p[3] >> 32;
-    uint32_t mult = p[3];
-    uint64_t delta;
-    __int128 total;
-
-    if (!(v->flags & 4) || shift >= 64 || !mult || p[4] != UINT64_MAX) {
-        return false;
-    }
-    delta = (counter - p[1]) & p[4];
-    if (delta > p[5]) {
-        return false;
-    }
-    total = (__int128)(int64_t)p[0] +
-            (__int128)((((unsigned __int128)delta * mult) + p[2]) >> shift);
-    if (total < 0 || total > INT64_MAX) {
-        return false;
-    }
-    *ns = total;
-    return true;
-}
-static bool gvm_hpet_time_cache_read(uint64_t addr, uint64_t *value)
-{
-    struct kvm_gvm_time_data v;
-    bool valid;
-    uint64_t c, ns;
-
-    if (addr != 0xfed00090 && addr != 0xfed00098 && addr != 0xfed000a0 &&
-        (addr < 0xfed000d0 || addr > 0xfed000e8)) {
-        return false;
-    }
-    for (;;) {
-        uint64_t seq = qatomic_load_acquire(&hpet_tcache_seq);
-        if (seq & 1) {
-            cpu_relax();
-            continue;
-        }
-        valid = hpet_tcache_valid;
-        v = hpet_tcache;
-        smp_rmb();
-        if (qatomic_read(&hpet_tcache_seq) == seq) {
-            break;
-        }
-    }
-    if (!valid) {
-        return false;
-    }
-    switch (addr) {
-    case 0xfed00090:
-        *value = (v.flags & 4) && gvm_hpet_local_counter_read(&c) &&
-                 hpet_tcache_mono(&v, c, &ns) ? ns : UINT64_MAX;
-        return true;
-    case 0xfed00098:
-        *value = (v.flags & 4) ? v.clock_seq : UINT64_MAX;
-        return true;
-    case 0xfed000a0:
-        *value = (v.flags & 4) ? v.time_generation : UINT64_MAX;
-        return true;
-    default:
-        *value = v.timekeeper[6 + (addr - 0xfed000d0) / 8];
-        return true;
-    }
-}
-
 static bool __attribute__((noinline)) gvm_hpet_local_counter_read(uint64_t *counter)
 {
     uint64_t deadline = 0;
@@ -286,9 +143,7 @@ static bool __attribute__((noinline)) gvm_hpet_local_counter_read(uint64_t *coun
     if (!default_ctx.local_id) {
         HpetLocalControl v;
         hpet_local_reference(&v);
-        if (!v.running || !hpet_pv_snap_counter(v.generation, counter)) {
-            *counter = v.counter_ns / HPET_CLK_PERIOD;
-        }
+        *counter = v.counter_ns / HPET_CLK_PERIOD;
     } else {
         for (;;) {
             HpetLocalModel v;
@@ -301,10 +156,7 @@ static bool __attribute__((noinline)) gvm_hpet_local_counter_read(uint64_t *coun
                 if (qatomic_read(&hpet_local_model.sequence) != v.sequence) {
                     continue;
                 }
-                if (!v.control.running ||
-                    !hpet_pv_snap_counter(v.control.generation, counter)) {
-                    *counter = ns / HPET_CLK_PERIOD;
-                }
+                *counter = ns / HPET_CLK_PERIOD;
                 break;
             }
             if (!deadline) {
@@ -335,97 +187,11 @@ static int hpet_local_call(int peer, uint16_t op, const void *data, size_t len,
     return ret < 0 ? ret : size != capacity ? -EPROTO : 0;
 }
 
-
-/* Serialized by the master's hpet_publish_lock. Readers never send RPCs.
- * Both page copies stay odd until the peer has acknowledged PREPARE; the
- * peer becomes readable first and the master becomes readable after its ACK. */
-static bool hpet_data_enabled, hpet_data_prepared, hpet_data_remote_prepared;
-
-static uint64_t hpet_data_remote_mask;
-static void hpet_data_remote(const struct kvm_gvm_time_data *p)
-{
-    for (int i = 1; i < 64; i++) {
-        HpetLocalReply r;
-        if (!(hpet_data_remote_mask & (1ULL << i))) {
-            continue;
-        }
-        if (hpet_local_call(i, HPET_LOCAL_TIME_DATA, p, sizeof(*p),
-                            &r, sizeof(r)) || r.status) {
-            fprintf(stderr, "GVM time page: remote publication to node %d failed\n", i);
-            abort();
-        }
-    }
-}
-
-static void hpet_data_prepare(void)
-{
-    struct kvm_gvm_time_data p = { .command = GVM_TIME_DATA_PREPARE };
-    if (!hpet_data_enabled || default_ctx.local_id) {
-        return;
-    }
-    if (hpet_data_prepared || kvm_gvm_time_data_publish(&p)) {
-        fprintf(stderr, "GVM time page: local invalidation failed\n");
-        abort();
-    }
-    hpet_data_prepared = true;
-    hpet_data_remote_mask = qatomic_read(&hpet_local_ready) ?
-                            qatomic_read(&hpet_local_peers) : 0;
-    hpet_data_remote_prepared = hpet_data_remote_mask != 0;
-    if (hpet_data_remote_prepared) {
-        hpet_data_remote(&p);
-    }
-}
-
-static void hpet_data_commit(void)
-{
-    struct kvm_gvm_time_data p = {
-        .command = GVM_TIME_DATA_COMMIT,
-        .flags = hpet_time_enabled ? 1 : 0,
-        .hpet_generation = hpet_generation,
-        .time_generation = hpet_time_generation,
-        .clock_seq = hpet_time_clock_seq,
-        .jiffies = hpet_jiffies,
-        .tick_generation = hpet_tick.generation,
-        .tick_jiffies = hpet_tick.active[0],
-        .tick_base = hpet_tick.active[1],
-        .next_period = hpet_next_period,
-    };
-    if (!hpet_data_enabled || default_ctx.local_id) {
-        return;
-    }
-    if (!hpet_data_prepared) {
-        abort();
-    }
-    memcpy(p.timekeeper, hpet_time_active, sizeof(p.timekeeper));
-    if (hpet_time_enabled && hpet_jiffies_valid) {
-        p.flags |= 2;
-    }
-    if (hpet_time_enabled && hpet_time_valid && hpet_shadow_enabled) {
-        p.flags |= 4;
-    }
-    if (hpet_time_enabled && hpet_next_period_enabled &&
-        hpet_next_period_valid && hpet_shadow_enabled) {
-        p.flags |= 8;
-    }
-    if (hpet_time_enabled && hpet_tick.valid && hpet_shadow_enabled) {
-        p.flags |= 16;
-    }
-    if (hpet_data_remote_prepared) {
-        hpet_data_remote(&p);
-    }
-    hpet_tcache_set(&p);
-    if (kvm_gvm_time_data_publish(&p)) {
-        fprintf(stderr, "GVM time page: local commit failed\n");
-        abort();
-    }
-    hpet_data_prepared = hpet_data_remote_prepared = false;
-}
-
 static bool hpet_local_message(int peer, rdma_msg_header_t *hdr, void *data)
 {
     HpetLocalReply r = { .status = -EPROTO };
     if (hdr->msg_type < HPET_LOCAL_HELLO ||
-        hdr->msg_type > HPET_LOCAL_TIME_DATA) {
+        hdr->msg_type > HPET_LOCAL_CONTROL) {
         return false;
     }
     if (hpet_local_enabled && router_ctx == &hpet_local_ctx && !hdr->flags) {
@@ -446,15 +212,6 @@ static bool hpet_local_message(int peer, rdma_msg_header_t *hdr, void *data)
                            r.control.generation == end.generation ? 0 : -EAGAIN;
             }
         } else if (g_ctx.local_id >= 1 && peer == 0 &&
-                   hdr->msg_type == HPET_LOCAL_TIME_DATA &&
-                   hdr->data_len == sizeof(struct kvm_gvm_time_data)) {
-            struct kvm_gvm_time_data p;
-            memcpy(&p, data, sizeof(p));
-            if (p.command == GVM_TIME_DATA_COMMIT) {
-                hpet_tcache_set(&p);
-            }
-            r.status = kvm_gvm_time_data_publish(&p);
-        } else if (g_ctx.local_id >= 1 && peer == 0 &&
                    hdr->msg_type == HPET_LOCAL_CONTROL &&
                    hdr->data_len == sizeof(HpetLocalControl)) {
             HpetLocalControl c;
@@ -469,9 +226,6 @@ static bool hpet_local_message(int peer, rdma_msg_header_t *hdr, void *data)
                 v.control_valid = 1;
             }
             hpet_local_model_store(&v);
-            if (c.prepare) {
-                hpet_pv_invalidate();
-            }
             pthread_mutex_unlock(&hpet_local_lock);
             r.status = 0;
         }
@@ -495,8 +249,6 @@ static void hpet_local_control_prepare(void)
     qatomic_set(&hpet_local_ref_sequence,
                 qatomic_read(&hpet_local_ref_sequence)+1);
     smp_wmb();
-    hpet_pv_invalidate();
-    hpet_data_prepare();
     hpet_local_control_mask = qatomic_read(&hpet_local_ready) ?
                               qatomic_read(&hpet_local_peers) : 0;
     for (int i = 1; i < 64; i++) {
@@ -518,7 +270,6 @@ static void hpet_local_control_commit(void)
     smp_wmb();
     qatomic_store_release(&hpet_local_ref_sequence,
                           qatomic_read(&hpet_local_ref_sequence)+1);
-    hpet_data_commit();
     /* Commit to exactly the peers that saw PREPARE; a peer that joins in
      * between receives its first control state on the next update. */
     if (!qatomic_read(&hpet_local_ready) || !hpet_local_control_mask) {
@@ -771,7 +522,7 @@ static int hpet_local_start(int local_id)
     fprintf(stderr, "GVM HPET: local interpolation, sync period=%"PRIu64" ns\n",
             hpet_local_period_ns);
     hws_start(local_id);
-    return hpet_pv_start();
+    return 0;
 }
 char *rdma_router_hpet_local_state(void)
 {
@@ -840,158 +591,4 @@ char *rdma_router_hpet_local_check(void)
     }
     g_string_append_c(out, ']');
     return g_string_free(out, false);
-}
-
-/* Guest-direct affine HPET. No new network channel: this publishes the
- * already calibrated node-local model into the KVM private time page.
- * The reader uses guest TSC minus the offset refreshed at vCPU entry.
- * This first ABI deliberately refuses scaled/nested TSC and APIC IDs >=448.
- */
-static pthread_t hpet_pv_thread;
-static bool hpet_pv_running, hpet_pv_started;
-static struct kvm_gvm_pvtime hpet_pv_last;
-static uint64_t hpet_pv_nominal_mult;
-
-static uint64_t hpet_pv_tsc(void)
-{
-    uint32_t lo, hi;
-    asm volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
-    return ((uint64_t)hi << 32) | lo;
-}
-static int hpet_pv_store(const struct kvm_gvm_pvtime *p)
-{
-    return kvm_gvm_pvtime_publish(p);
-}
-static void hpet_pv_invalidate(void)
-{
-    struct kvm_gvm_pvtime p = { 0 };
-    if (qatomic_read(&hpet_pv_started)) {
-        if (hpet_pv_store(&p)) {
-            fprintf(stderr, "GVM PV HPET: invalidation failed\n");
-            abort();
-        }
-        hpet_pv_last.valid = 0;
-        hpet_pv_snap_set(NULL);
-    }
-}
-static void hpet_pv_publish(void)
-{
-    HpetLocalControl c;
-    HpetLocalModel v;
-    uint64_t a, b, raw, ns, generation, tsc;
-    struct kvm_gvm_pvtime p = { 0 };
-    pthread_mutex_t *lock = default_ctx.local_id ?
-                           &hpet_local_lock : &hpet_publish_lock;
-    pthread_mutex_lock(lock);
-    a = hpet_pv_tsc();
-    if (!default_ctx.local_id) {
-        hpet_local_reference(&c);
-        ns = c.counter_ns;
-        generation = c.generation;
-        p.valid = c.running;
-    } else {
-        hpet_local_model_copy(&v);
-        raw = hpet_local_raw_ns();
-        ns = hpet_local_counter_at(&v, raw);
-        generation = v.control.generation;
-        p.valid = v.clock_valid && v.control_valid && v.control.running;
-    }
-    b = hpet_pv_tsc();
-    tsc = a + (b-a)/2;
-    p.tsc_base = tsc;
-    p.generation = generation;
-    p.period_ns = HPET_CLK_PERIOD;
-    p.ns_base = ns;
-    p.mult = hpet_pv_nominal_mult;
-    if (p.valid && hpet_pv_last.valid &&
-        p.generation == hpet_pv_last.generation) {
-        /* Continuous phase: never step back on a background publication.
-         * Gradually follow QEMU's calibrated reference over 100ms. */
-        uint64_t predicted = hpet_pv_last.ns_base +
-            hpet_local_muldiv(tsc-hpet_pv_last.tsc_base,
-                              hpet_pv_last.mult, 1ULL << 32);
-        int64_t error = (int64_t)ns - (int64_t)predicted;
-        long double correction = (long double)error / 100000000.0L;
-        correction = MAX(-0.0005L, MIN(0.0005L, correction));
-        p.ns_base = predicted;
-        p.mult = hpet_pv_nominal_mult * (1.0L + correction);
-    }
-    if (hpet_pv_store(&p)) {
-        fprintf(stderr, "GVM PV HPET: publication failed\n");
-        abort();
-    }
-    hpet_pv_last = p;
-    hpet_pv_snap_set(&p);
-    pthread_mutex_unlock(lock);
-}
-static void *hpet_pv_publisher(void *unused)
-{
-    const char *cpu = getenv("GVM_HPET_PVTIME_CPU");
-    cpu_set_t set;
-    unsigned long n;
-    char *end;
-    pthread_setname_np(pthread_self(), "gvm-pv-hpet");
-    if (cpu) {
-        n = strtoul(cpu, &end, 10);
-        if (!*cpu || *end || n >= CPU_SETSIZE) {
-            abort();
-        }
-        CPU_ZERO(&set); CPU_SET(n, &set);
-        if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set)) {
-            abort();
-        }
-    }
-    /* Estimate host-TSC to CLOCK_MONOTONIC_RAW ratio once. The ongoing
-     * phase servo follows master HPET and host clock discipline. */
-    uint64_t t0 = hpet_pv_tsc(), r0 = hpet_local_raw_ns();
-    g_usleep(200000);
-    uint64_t t1 = hpet_pv_tsc(), r1 = hpet_local_raw_ns();
-    hpet_pv_nominal_mult = hpet_local_muldiv(r1-r0, 1ULL << 32, t1-t0);
-    if (!hpet_pv_nominal_mult) {
-        abort();
-    }
-    fprintf(stderr, "GVM PV HPET: local TSC mult=%"PRIu64
-            "/2^32, publication=10ms\n", hpet_pv_nominal_mult);
-    while (qatomic_read(&hpet_pv_running)) {
-        hpet_pv_publish();
-        g_usleep(10000);
-    }
-    return NULL;
-}
-static int hpet_pv_start(void)
-{
-    const char *enable = getenv("GVM_HPET_PVTIME");
-    struct kvm_gvm_pvtime p = { 0 };
-    if (!enable || strcmp(enable, "1")) {
-        return 0;
-    }
-    if (hpet_pv_store(&p)) {
-        fprintf(stderr, "GVM PV HPET: KVM private time page unavailable\n");
-        return -ENODEV;
-    }
-    if (g_strcmp0(getenv("GVM_TIME_PAGE"), "1") == 0) {
-        hpet_data_enabled = true;
-        if (!default_ctx.local_id) {
-            pthread_mutex_lock(&hpet_publish_lock);
-            hpet_data_prepare();
-            hpet_data_commit();
-            pthread_mutex_unlock(&hpet_publish_lock);
-        }
-        fprintf(stderr, "GVM time page: local read replicas enabled\n");
-    }
-    qatomic_set(&hpet_pv_started, true);
-    qatomic_set(&hpet_pv_running, true);
-    if (pthread_create(&hpet_pv_thread, NULL, hpet_pv_publisher, NULL)) {
-        qatomic_set(&hpet_pv_started, false);
-        return -EIO;
-    }
-    return 0;
-}
-static void hpet_pv_stop(void)
-{
-    if (qatomic_read(&hpet_pv_started)) {
-        qatomic_set(&hpet_pv_running, false);
-        pthread_join(hpet_pv_thread, NULL);
-        qatomic_set(&hpet_pv_started, false);
-    }
 }

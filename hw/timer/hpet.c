@@ -452,9 +452,6 @@ static uint64_t hpet_ram_read(void *opaque, hwaddr addr,
     uint64_t cur_tick;
 
     trace_hpet_ram_read(addr);
-    if (s->hpet_id == 0 && size == 8 && gvm_hpet_time_read(addr, &cur_tick)) {
-        return cur_tick;
-    }
 
     /*address range of all TN regs*/
     if (addr >= 0x100 && addr <= 0x3ff) {
@@ -514,9 +511,6 @@ static void hpet_ram_write(void *opaque, hwaddr addr,
     uint64_t old_val, new_val, cleared;
 
     trace_hpet_ram_write(addr, value);
-    if (s->hpet_id == 0 && size == 8 && gvm_hpet_time_write(addr, value)) {
-        return;
-    }
 
     /*address range of all TN regs*/
     if (addr >= 0x100 && addr <= 0x3ff) {
@@ -666,10 +660,6 @@ static void hpet_reset(DeviceState *d)
     HPETState *s = HPET(d);
     SysBusDevice *sbd = SYS_BUS_DEVICE(d);
     int i;
-
-    if (s->hpet_id == 0) {
-        gvm_hpet_time_reset();
-    }
 
     for (i = 0; i < s->num_timers; i++) {
         HPETTimer *timer = &s->timer[i];

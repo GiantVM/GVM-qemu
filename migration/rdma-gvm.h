@@ -23,8 +23,6 @@ typedef struct {
 
 // 初始化路由器
 int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port);
-int rdma_router_time_local_start(void);
-void rdma_router_time_local_stop(void);
 
 // 发送请求并等待响应
 int rdma_router_send_request(int target_id, uint16_t msg_type, 

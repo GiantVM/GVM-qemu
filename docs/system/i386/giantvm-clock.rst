@@ -38,3 +38,14 @@ Check the peer log for ``GVM TSC:`` and the guest's
 RDTSC reads do not require DSM or a network round trip. Linux timekeeping
 metadata, including VVAR, still uses normal guest memory. Calibration
 cannot guarantee strict ordering of arbitrarily close cross-host reads.
+
+Upgrading existing deployments
+------------------------------
+
+Remove the private guest time-page reservation, guest jiffies module
+settings and custom time publication environment settings from old
+launch profiles. The guest-specific hypercalls and extended HPET
+registers have been retired. Native Linux pvclock and the optional
+standard HPET main-counter snapshot remain available. Upgrade all
+owners together because the RDMA snapshot descriptor and slot size
+have changed.

@@ -1,7 +1,4 @@
 #include "qemu/osdep.h"
-#include "sysemu/kvm.h"
-#include <linux/kvm.h>
-#include "hw/timer/gvm-hpet.h"
 #include "qemu/rcu.h"
 #include "qemu/host-utils.h"
 #include "hw/core/cpu.h"
@@ -153,14 +150,12 @@ static msg_handler_t g_control_handler;
  */
 #define HPET_SNAPSHOT_MSG 0x7ff0
 #define HPET_SNAPSHOT_SLOTS 256
+#define HPET_SNAPSHOT_ABI UINT64_C(0x47564d4850455401)
 typedef struct HpetSlot {
     uint64_t sequence, counter, host_ns, generation;
-    uint64_t jiffies, mono_ns, time_flags, time_generation;
-    uint64_t next_period, clock_seq, next_leap;
-    uint64_t offs_real, offs_boot, offs_tai, max_idle;
-    uint64_t tick_generation, tick_jiffies, tick_base, reserved[6];
+    uint64_t reserved[4];
 } HpetSlot;
-G_STATIC_ASSERT(sizeof(HpetSlot) == 192);
+G_STATIC_ASSERT(sizeof(HpetSlot) == 64);
 typedef struct HpetPublication {
     uint64_t latest;
     uint64_t reserved[7];
@@ -183,56 +178,7 @@ static unsigned hpet_publish_cpu;
 static uint64_t hpet_publish_period_ns = 10000;
 static uint64_t hpet_publish_updates, hpet_publish_max_gap, hpet_publish_last_ns;
 
-/* All update state is private to master QEMU and protected by publish_lock. */
-static bool hpet_time_enabled, hpet_jiffies_valid, hpet_time_valid;
-static uint64_t hpet_jiffies, hpet_time_generation, hpet_time_last_mono;
-/* Conversion tuple followed by leap deadline and real/boot/TAI offsets. */
-static uint64_t hpet_time_pending[11], hpet_time_active[11];
-static uint64_t hpet_time_clock_seq;
-static unsigned hpet_time_pending_mask;
-static GvmHpetTickState hpet_tick;
-static uint64_t hpet_next_period;
-static bool hpet_next_period_valid, hpet_next_period_enabled;
-
 #include "gvm-hpet-local.inc.c"
-
-static uint64_t hpet_time_value(const HpetSlot *slot, uint64_t addr)
-{
-    switch (addr) {
-    case 0xfed00040:
-        return (slot->time_flags & 16) ? slot->tick_generation : UINT64_MAX;
-    case 0xfed00048:
-        return slot->tick_jiffies;
-    case 0xfed00050:
-        return slot->tick_base;
-    case 0xfed00058:
-        return (slot->time_flags & 4) ? slot->max_idle : UINT64_MAX;
-    case 0xfed000f0:
-        return slot->counter;
-    case 0xfed00080:
-        return (slot->time_flags & 1) ? GVM_TIME_MAGIC : 0;
-    case 0xfed00088:
-        return (slot->time_flags & 2) ? slot->jiffies : UINT64_MAX;
-    case 0xfed00090:
-        return (slot->time_flags & 4) ? slot->mono_ns : UINT64_MAX;
-    case 0xfed000c8:
-        return (slot->time_flags & 8) ? slot->next_period : UINT64_MAX;
-    case 0xfed00098:
-        return (slot->time_flags & 4) ? slot->clock_seq : UINT64_MAX;
-    case 0xfed000a0:
-        return (slot->time_flags & 4) ? slot->time_generation : UINT64_MAX;
-    case 0xfed000d0:
-        return slot->next_leap;
-    case 0xfed000d8:
-        return slot->offs_real;
-    case 0xfed000e0:
-        return slot->offs_boot;
-    case 0xfed000e8:
-        return slot->offs_tai;
-    default:
-        return 0;
-    }
-}
 
 static void hpet_publish_locked(void)
 {
@@ -243,51 +189,12 @@ static void hpet_publish_locked(void)
         ((uint64_t)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
          hpet_shadow_offset) / HPET_CLK_PERIOD : hpet_shadow_counter;
 
-    uint64_t flags = hpet_time_enabled ? 1 : 0;
-    uint64_t mono = UINT64_MAX;
-
-    if (hpet_time_enabled && hpet_jiffies_valid) {
-        flags |= 2;
-    }
-    if (hpet_time_enabled && hpet_time_valid && hpet_shadow_enabled) {
-        uint64_t value;
-        if (gvm_hpet_time_to_ns(hpet_time_active, counter, &value)) {
-            /* A single publisher enforces monotonicity in private host RAM. */
-            mono = MAX(value, hpet_time_last_mono);
-            hpet_time_last_mono = mono;
-            flags |= 4;
-        }
-    }
-
-    if (hpet_time_enabled && hpet_next_period_enabled &&
-        hpet_next_period_valid && hpet_shadow_enabled) {
-        flags |= 8;
-    }
-
-    if (hpet_time_enabled && hpet_tick.valid && hpet_shadow_enabled) {
-        flags |= 16;
-    }
-
     /* Invalidate before changing payload, publish the sequence last. */
     qatomic_set(&slot->sequence, 0);
     smp_wmb();
     qatomic_set(&slot->counter, counter);
     qatomic_set(&slot->host_ns, now);
     qatomic_set(&slot->generation, hpet_generation);
-    qatomic_set(&slot->jiffies, hpet_jiffies);
-    qatomic_set(&slot->mono_ns, mono);
-    qatomic_set(&slot->time_flags, flags);
-    qatomic_set(&slot->time_generation, hpet_time_generation);
-    qatomic_set(&slot->next_period, hpet_next_period);
-    qatomic_set(&slot->clock_seq, hpet_time_clock_seq);
-    qatomic_set(&slot->next_leap, hpet_time_active[6]);
-    qatomic_set(&slot->offs_real, hpet_time_active[7]);
-    qatomic_set(&slot->offs_boot, hpet_time_active[8]);
-    qatomic_set(&slot->offs_tai, hpet_time_active[9]);
-    qatomic_set(&slot->max_idle, hpet_time_active[10]);
-    qatomic_set(&slot->tick_generation, hpet_tick.generation);
-    qatomic_set(&slot->tick_jiffies, hpet_tick.active[0]);
-    qatomic_set(&slot->tick_base, hpet_tick.active[1]);
     smp_wmb();
     qatomic_set(&slot->sequence, seq);
     smp_wmb();
@@ -304,14 +211,6 @@ void gvm_hpet_snapshot_update(bool enabled, uint64_t offset, uint64_t counter)
 {
     pthread_mutex_lock(&hpet_publish_lock);
     hpet_local_control_prepare();
-    hpet_time_valid = false;
-    hpet_next_period_valid = false;
-    gvm_hpet_tick_invalidate(&hpet_tick);
-    hpet_time_pending_mask = 0;
-    hpet_time_generation++;
-    if (!enabled) {
-        hpet_jiffies_valid = false;
-    }
     hpet_shadow_ready = true;
     hpet_shadow_enabled = enabled;
     hpet_shadow_offset = offset;
@@ -324,12 +223,9 @@ void gvm_hpet_snapshot_update(bool enabled, uint64_t offset, uint64_t counter)
     pthread_mutex_unlock(&hpet_publish_lock);
 }
 
-bool gvm_hpet_snapshot_local_addr(uint64_t addr, uint64_t *counter)
+bool gvm_hpet_snapshot_local(uint64_t *counter)
 {
-    if (addr == 0xfed000f0 && gvm_hpet_local_counter_read(counter)) {
-        return true;
-    }
-    if (gvm_hpet_time_cache_read(addr, counter)) {
+    if (gvm_hpet_local_counter_read(counter)) {
         return true;
     }
     if (!hpet_snapshot_enabled || default_ctx.local_id != 0) {
@@ -339,24 +235,7 @@ bool gvm_hpet_snapshot_local_addr(uint64_t addr, uint64_t *counter)
         uint64_t seq = qatomic_load_acquire(&hpet_publication.latest);
         HpetSlot *slot = &hpet_publication.slots[seq % HPET_SNAPSHOT_SLOTS];
         uint64_t before = qatomic_load_acquire(&slot->sequence);
-        HpetSlot copy;
-        /* Values are protected by the slot's publication sequence. */
-        copy.counter = qatomic_read(&slot->counter);
-        copy.jiffies = qatomic_read(&slot->jiffies);
-        copy.mono_ns = qatomic_read(&slot->mono_ns);
-        copy.time_flags = qatomic_read(&slot->time_flags);
-        copy.next_period = qatomic_read(&slot->next_period);
-        copy.time_generation = qatomic_read(&slot->time_generation);
-        copy.clock_seq = qatomic_read(&slot->clock_seq);
-        copy.next_leap = qatomic_read(&slot->next_leap);
-        copy.offs_real = qatomic_read(&slot->offs_real);
-        copy.offs_boot = qatomic_read(&slot->offs_boot);
-        copy.offs_tai = qatomic_read(&slot->offs_tai);
-        copy.max_idle = qatomic_read(&slot->max_idle);
-        copy.tick_generation = qatomic_read(&slot->tick_generation);
-        copy.tick_jiffies = qatomic_read(&slot->tick_jiffies);
-        copy.tick_base = qatomic_read(&slot->tick_base);
-        uint64_t value = hpet_time_value(&copy, addr);
+        uint64_t value = qatomic_read(&slot->counter);
         uint64_t published_ns = qatomic_read(&slot->host_ns);
         smp_rmb();
         if (seq && before == seq && qatomic_read(&slot->sequence) == seq) {
@@ -369,88 +248,6 @@ bool gvm_hpet_snapshot_local_addr(uint64_t addr, uint64_t *counter)
             return true;
         }
     }
-}
-
-bool gvm_hpet_snapshot_local(uint64_t *counter)
-{
-    return gvm_hpet_snapshot_local_addr(0xfed000f0, counter);
-}
-
-bool gvm_hpet_time_read(uint64_t reg, uint64_t *value)
-{
-    if (!hpet_time_enabled || !gvm_hpet_time_addr(0xfed00000 + reg)) {
-        return false;
-    }
-    return gvm_hpet_snapshot_local_addr(0xfed00000 + reg, value);
-}
-
-bool gvm_hpet_time_write(uint64_t reg, uint64_t value)
-{
-    if (!hpet_time_enabled || default_ctx.local_id != 0 ||
-        !gvm_hpet_time_addr(0xfed00000 + reg)) {
-        return false;
-    }
-    bool commit = reg == GVM_TICK_COMMIT || reg == GVM_TIME_JIFFIES ||
-                  reg == GVM_TIME_COMMIT || reg == GVM_TIME_NEXT_PERIOD;
-    pthread_mutex_lock(&hpet_publish_lock);
-    if (commit) {
-        hpet_data_prepare();
-    }
-    if (reg == GVM_TIME_MAX_IDLE) {
-        hpet_time_pending[10] = value;
-        hpet_time_pending_mask |= 1U << 10;
-    } else if (reg == GVM_TICK_JIFFIES || reg == GVM_TICK_BASE ||
-               reg == GVM_TICK_COMMIT || reg == GVM_TIME_JIFFIES) {
-        gvm_hpet_tick_write(&hpet_tick, reg, value,
-                            &hpet_jiffies, &hpet_jiffies_valid);
-    } else if (reg == GVM_TIME_NEXT_PERIOD) {
-        hpet_next_period = value;
-        hpet_next_period_valid = value <= INT64_MAX;
-    } else if (reg >= GVM_TIME_MONO && reg <= GVM_TIME_MAX_CYCLES) {
-        unsigned index = (reg - GVM_TIME_MONO) / 8;
-        hpet_time_pending[index] = value;
-        hpet_time_pending_mask |= 1U << index;
-    } else if (reg >= GVM_TIME_NEXT_LEAP && reg <= GVM_TIME_OFFS_TAI) {
-        unsigned index = 6 + (reg - GVM_TIME_NEXT_LEAP) / 8;
-        hpet_time_pending[index] = value;
-        hpet_time_pending_mask |= 1U << index;
-    } else if (reg == GVM_TIME_COMMIT) {
-        hpet_time_valid = gvm_hpet_time_commit_valid(hpet_time_pending,
-            hpet_time_pending_mask, value);
-        if (hpet_time_valid) {
-            memcpy(hpet_time_active, hpet_time_pending, sizeof(hpet_time_active));
-            hpet_time_clock_seq = value >> 32;
-        }
-        hpet_time_pending_mask = 0;
-        hpet_time_generation++;
-    }
-    /* Staging registers do not expose a partially updated tuple. */
-    if (reg == GVM_TICK_COMMIT || reg == GVM_TIME_JIFFIES || reg == GVM_TIME_COMMIT ||
-        reg == GVM_TIME_NEXT_PERIOD) {
-        hpet_publish_locked();
-    }
-    if (commit) {
-        hpet_data_commit();
-    }
-    pthread_mutex_unlock(&hpet_publish_lock);
-    return true;
-}
-
-void gvm_hpet_time_reset(void)
-{
-    pthread_mutex_lock(&hpet_publish_lock);
-    hpet_data_prepare();
-    hpet_time_valid = hpet_jiffies_valid = false;
-    hpet_next_period_valid = false;
-    gvm_hpet_tick_invalidate(&hpet_tick);
-    hpet_time_pending_mask = 0;
-    hpet_time_last_mono = 0;
-    hpet_time_generation++;
-    if (hpet_snapshot_enabled && default_ctx.local_id == 0) {
-        hpet_publish_locked();
-    }
-    hpet_data_commit();
-    pthread_mutex_unlock(&hpet_publish_lock);
 }
 
 static void *hpet_publisher(void *opaque)
@@ -537,13 +334,6 @@ static int hpet_snapshot_start(int local_id, unsigned lanes)
             hpet_publish_period_ns = value;
         }
     }
-    hpet_time_enabled = getenv("GVM_TIME_SNAPSHOT") &&
-                        !strcmp(getenv("GVM_TIME_SNAPSHOT"), "1");
-    hpet_next_period_enabled = !getenv("GVM_TIME_NEXT_PERIOD") ||
-        strcmp(getenv("GVM_TIME_NEXT_PERIOD"), "0");
-    if (hpet_time_enabled) {
-        fprintf(stderr, "GVM HPET: private guest time snapshots enabled\n");
-    }
     hpet_snapshot_enabled = true;
     qatomic_set(&hpet_snapshot_reads, local_id != 0);
     if (!local_id) {
@@ -560,46 +350,6 @@ static int hpet_snapshot_start(int local_id, unsigned lanes)
                 HPET_SNAPSHOT_SLOTS);
     }
     return 0;
-}
-
-/* Single-instance PV time uses the same model, without any router or DSM. */
-int rdma_router_time_local_start(void)
-{
-    int ret;
-    if (g_strcmp0(getenv("GVM_HPET_PVTIME"), "1")) {
-        return 0;
-    }
-    if (!kvm_enabled() || !hpet_shadow_ready ||
-        g_strcmp0(getenv("GVM_HPET_SNAPSHOT"), "1") ||
-        g_strcmp0(getenv("GVM_HPET_LOCAL"), "1")) {
-        fprintf(stderr, "Standalone PV time requires KVM, HPET and local snapshots\n");
-        return -EINVAL;
-    }
-    default_ctx.local_id = 0;
-    default_ctx.total_nodes = 1;
-    ret = hpet_snapshot_start(0, 1);
-    if (!ret) {
-        ret = hpet_local_start(0);
-    }
-    if (!ret) {
-        fprintf(stderr, "GVM PV time: single instance, no DSM or transport\n");
-    }
-    return ret;
-}
-
-void rdma_router_time_local_stop(void)
-{
-    hpet_pv_stop();
-    if (hpet_local_vm_handler) {
-        qemu_del_vm_change_state_handler(hpet_local_vm_handler);
-        hpet_local_vm_handler = NULL;
-    }
-    if (hpet_publish_started) {
-        qatomic_set(&hpet_publish_running, false);
-        pthread_join(hpet_publish_thread, NULL);
-        hpet_publish_started = false;
-    }
-    hpet_snapshot_enabled = hpet_local_enabled = hpet_data_enabled = false;
 }
 
 static bool hpet_snapshot_descriptor(int peer, rdma_msg_header_t *hdr)
@@ -629,7 +379,7 @@ static bool hpet_snapshot_descriptor(int peer, rdma_msg_header_t *hdr)
         .address = (uintptr_t)&hpet_publication,
         .rkey = conn->hpet_mr->rkey,
         .size = sizeof(hpet_publication),
-        .abi = GVM_TIME_MAGIC,
+        .abi = HPET_SNAPSHOT_ABI,
     };
     if (rdma_router_send_response(peer, hdr->msg_type, hdr->sequence,
                                    &desc, sizeof(desc)) < 0) {
@@ -1262,7 +1012,7 @@ int rdma_router_init(int local_id, int total_nodes, char **hosts, int base_port)
                                    &desc, sizeof(desc), &size, 30000);
             if (ret < 0 || size != sizeof(desc) ||
                 desc.size != sizeof(hpet_publication) || !desc.address ||
-                desc.abi != GVM_TIME_MAGIC) {
+                desc.abi != HPET_SNAPSHOT_ABI) {
                 router_ctx = NULL;
                 return -EPROTO;
             }
@@ -2007,7 +1757,7 @@ static int hpet_rdma_read(rdma_conn_t *conn, uint64_t offset, size_t len)
     return 0;
 }
 
-static int hpet_snapshot_read(uint64_t addr, void *reply, size_t capacity, size_t *reply_len)
+static int hpet_snapshot_read(void *reply, size_t capacity, size_t *reply_len)
 {
     rdma_conn_t *conn = g_ctx.request_conns[0];
     uint64_t deadline = rdma_monotonic_ms() + 5000;
@@ -2060,8 +1810,7 @@ static int hpet_snapshot_read(uint64_t addr, void *reply, size_t capacity, size_
             ret = -ETIMEDOUT;
             continue;
         }
-        uint64_t value = hpet_time_value(&slot, addr);
-        memcpy(reply, &value, capacity);
+        memcpy(reply, &slot.counter, capacity);
         *reply_len = capacity;
         ret = 0;
         break;
@@ -2098,7 +1847,7 @@ int rdma_router_hpet_call(unsigned cpu, uint16_t msg_type,
             } else {
                 memcpy(&addr, (const char *)data + sizeof(int32_t), sizeof(addr));
                 ret = gvm_hpet_snapshot_addr(addr) ?
-                    hpet_snapshot_read(addr, reply, capacity, reply_len) : -EINVAL;
+                    hpet_snapshot_read(reply, capacity, reply_len) : -EINVAL;
             }
         }
     } else {
@@ -2238,7 +1987,6 @@ static void rdma_router_cleanup_one(void)
 
 void rdma_router_cleanup(void)
 {
-    hpet_pv_stop();
     if (hpet_local_vm_handler) {
         qemu_del_vm_change_state_handler(hpet_local_vm_handler);
         hpet_local_vm_handler = NULL;

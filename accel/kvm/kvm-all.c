@@ -3211,27 +3211,13 @@ int kvm_cpu_exec(CPUState *cpu)
             ret = 0;
             break;
         case KVM_EXIT_MMIO:
-            /*
-             * Published HPET/time reads already use a sequence-checked,
-             * host-private snapshot. Master vCPUs can use the same reader
-             * as the dedicated time channels without entering the device
-             * model or taking BQL. Keep control registers, writes, disabled
-             * publications and all slave reads on their existing paths.
-             */
+            /* Only the standard HPET main counter has a local snapshot. */
             if (!run->mmio.is_write &&
+                gvm_hpet_snapshot_addr(run->mmio.phys_addr) &&
                 (run->mmio.len == 4 || run->mmio.len == 8)) {
                 uint64_t value;
-                bool handled = false;
 
-                if (run->mmio.phys_addr == 0xfed000f0) {
-                    handled = gvm_hpet_snapshot_local(&value);
-                } else if (run->mmio.len == 8 &&
-                           gvm_hpet_snapshot_addr(run->mmio.phys_addr) &&
-                           gvm_hpet_time_addr(run->mmio.phys_addr)) {
-                    handled = gvm_hpet_time_read(
-                        run->mmio.phys_addr - 0xfed00000, &value);
-                }
-                if (handled) {
+                if (gvm_hpet_snapshot_local(&value)) {
                     stn_le_p(run->mmio.data, run->mmio.len, value);
                     ret = 0;
                     break;
@@ -4588,14 +4574,4 @@ int kvm_ioapic_router_handle(struct kvm_irq_routing *routing)
 int ddev_pci_inject_msi(MSIMessage msg)
 {
     return kvm_irqchip_send_msi(kvm_state, msg);
-}
-
-int kvm_gvm_pvtime_publish(const struct kvm_gvm_pvtime *p)
-{
-    return kvm_vm_ioctl(kvm_state, KVM_GVM_PVTIME_UPDATE, p);
-}
-
-int kvm_gvm_time_data_publish(const struct kvm_gvm_time_data *p)
-{
-    return kvm_vm_ioctl(kvm_state, KVM_GVM_TIME_DATA_UPDATE, p);
 }

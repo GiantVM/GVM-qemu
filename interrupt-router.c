@@ -410,7 +410,7 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
          * neither path acquires the PCI directory or enters the HPET model. */
         if (rdma_router_is_hpet_lane()) {
             uint64_t value;
-            if (gvm_hpet_snapshot_local_addr(addr, &value)) {
+            if (gvm_hpet_snapshot_local(&value)) {
                 memcpy(mmio_data, &value, len);
                 rdma_router_send_response(peer_id, MMIO, hdr->sequence,
                                           mmio_data, len);
@@ -424,7 +424,7 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         }
         
         /* 如果是读操作，需要回复 */
-        if ((!is_write || gvm_hpet_time_addr(addr)) && hdr->flags == 0) {
+        if (!is_write && hdr->flags == 0) {
             rdma_router_send_response(peer_id, MMIO, hdr->sequence, 
                                       mmio_data, len);
         }
@@ -688,10 +688,6 @@ void start_io_router(void)
     
     if (ms->local_cpus == ms->smp.cpus) {
         printf("Single QEMU instance, router not needed\n");
-        if (rdma_router_time_local_start() < 0) {
-            error_report("Cannot initialize standalone PV time");
-            exit(1);
-        }
         return;
     }
     
@@ -754,7 +750,6 @@ void disconnect_io_router(void)
     MachineState *ms = MACHINE(qdev_get_machine());
     
     if (ms->local_cpus == ms->smp.cpus) {
-        rdma_router_time_local_stop();
         return;
     }
     
@@ -835,8 +830,8 @@ void mmio_forwarding(hwaddr addr, MemTxAttrs attrs, uint8_t *data,
                      int len, bool is_write)
 {
     uint64_t local_counter;
-    if (!is_write && addr == 0xfed000f0 && (len == 4 || len == 8) &&
-        gvm_hpet_snapshot_local_addr(addr, &local_counter)) {
+    if (!is_write && gvm_hpet_snapshot_addr(addr) && (len == 4 || len == 8) &&
+        gvm_hpet_snapshot_local(&local_counter)) {
         memcpy(data, &local_counter, len);
         return;
     }
@@ -882,15 +877,10 @@ void mmio_forwarding(hwaddr addr, MemTxAttrs attrs, uint8_t *data,
             error_report("HPET counter RPC failed (%d, size %zu)", ret, resp_len);
             exit(EXIT_FAILURE);
         }
-    } else if (!is_write || gvm_hpet_time_addr(addr)) {
-        /* Time tuple writes require an execution ACK before the next write. */
+    } else if (!is_write) {
         size_t resp_len = 0;
-        int ret = rdma_router_send_request(0, MMIO, msg_data, data_size,
-                                          data, &resp_len);
-        if (gvm_hpet_time_addr(addr) && (ret < 0 || resp_len != len)) {
-            error_report("GVM time register transaction failed (%d)", ret);
-            exit(EXIT_FAILURE);
-        }
+        rdma_router_send_request(0, MMIO, msg_data, data_size,
+                                 data, &resp_len);
     } else {
         rdma_router_send_request(0, MMIO, msg_data, data_size,
                                  NULL, NULL);
