@@ -114,7 +114,7 @@ static inline bool gvm_hpet_time_to_ns(const uint64_t p[6], uint64_t counter,
     *value = total;
     return true;
 }
-#ifdef CONFIG_RDMA
+#ifdef CONFIG_GVM
 bool gvm_hpet_time_read(uint64_t reg, uint64_t *value);
 bool gvm_hpet_time_write(uint64_t reg, uint64_t value);
 void gvm_hpet_time_reset(void);

@@ -1939,6 +1939,14 @@ if not get_option('rdma').auto() or have_system
   endforeach
 endif
 
+gvm = get_option('gvm').require(
+  host_os == 'linux' and 'x86_64-softmmu' in target_dirs and
+  'x86_64-softmmu' in kvm_targets and 'CONFIG_KVM' in accelerators,
+  error_message: 'GiantVM requires Linux x86_64 system emulation with KVM'
+).require(rdma.found(),
+  error_message: 'GiantVM requires the RDMA libraries (librdmacm and libibverbs)'
+).allowed()
+
 cacard = not_found
 if not get_option('smartcard').auto() or have_system
   cacard = dependency('libcacard', required: get_option('smartcard'),
@@ -2333,6 +2341,7 @@ config_host_data.set('CONFIG_OPENGL', opengl.found())
 config_host_data.set('CONFIG_PLUGIN', get_option('plugins'))
 config_host_data.set('CONFIG_RBD', rbd.found())
 config_host_data.set('CONFIG_RDMA', rdma.found())
+config_host_data.set('CONFIG_GVM', gvm)
 config_host_data.set('CONFIG_RELOCATABLE', get_option('relocatable'))
 config_host_data.set('CONFIG_SAFESTACK', get_option('safe_stack'))
 config_host_data.set('CONFIG_SDL', sdl.found())
@@ -4487,6 +4496,7 @@ summary_info += {'Linux AIO support': libaio}
 summary_info += {'Linux io_uring support': linux_io_uring}
 summary_info += {'ATTR/XATTR support': libattr}
 summary_info += {'RDMA support':      rdma}
+summary_info += {'GiantVM support':   gvm}
 summary_info += {'fdt support':       fdt_opt == 'internal' ? 'internal' : fdt}
 summary_info += {'libcap-ng support': libcap_ng}
 summary_info += {'bpf support':       libbpf}

@@ -38,7 +38,6 @@ tests = {
   'test-qht': [],
   'test-qtree': [],
   'test-bitops': [],
-  'test-gvm-time': [],
   'test-bitcnt': [],
   'test-qgraph': ['../qtest/libqos/qgraph.c'],
   'check-qom-interface': [qom],
@@ -50,7 +49,8 @@ tests = {
   'test-interval-tree': [],
 }
 
-if host_os == 'linux'
+if gvm
+  tests += {'test-gvm-time': []}
   tests += {'test-gvm-transport': ['../../migration/gvm-transport.c', '../../migration/gvm-shm.c']}
 endif
 

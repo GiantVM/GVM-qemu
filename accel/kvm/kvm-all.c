@@ -1187,6 +1187,20 @@ int kvm_check_extension(KVMState *s, unsigned int extension)
     return ret;
 }
 
+bool kvm_gvm_supported(bool shm, bool tcp)
+{
+    unsigned int required = shm ? KVM_GVM_CAP_SHM :
+                            tcp ? KVM_GVM_CAP_TCP : KVM_GVM_CAP_RDMA;
+    int caps = kvm_check_extension(kvm_state, KVM_CAP_GVM_TRANSPORTS);
+
+    if (caps) {
+        return (caps & required) != 0;
+    }
+    /* Older LTS modules report only DSM. The per-VM ioctl still has to
+     * succeed before the VM can start, including for shared memory. */
+    return kvm_check_extension(kvm_state, KVM_CAP_X86_DSM) > 0;
+}
+
 int kvm_vm_check_extension(KVMState *s, unsigned int extension)
 {
     int ret;

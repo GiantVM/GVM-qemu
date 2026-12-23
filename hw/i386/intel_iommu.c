@@ -4550,6 +4550,7 @@ static Notifier vtd_machine_done_notify = {
     .notify = vtd_machine_done_hook,
 };
 
+#ifdef CONFIG_GVM
 /* QMP property callbacks run with the BQL, like the QI MMIO control path. */
 static bool vtd_get_notify_context_cache(Object *obj, Error **errp)
 {
@@ -4635,6 +4636,7 @@ static void vtd_set_leaf_batch_read(Object *obj, bool enabled, Error **errp)
     INTEL_IOMMU_DEVICE(obj)->ddev_leaf_batch_read = enabled;
 }
 
+#endif
 static void vtd_realize(DeviceState *dev, Error **errp)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
@@ -4720,6 +4722,7 @@ static void vtd_realize(DeviceState *dev, Error **errp)
     /* Pseudo address space under root PCI bus. */
     x86ms->ioapic_as = vtd_host_dma_iommu(bus, s, Q35_PSEUDO_DEVFN_IOAPIC);
     qemu_add_machine_init_done_notifier(&vtd_machine_done_notify);
+#ifdef CONFIG_GVM
     object_property_add_bool(OBJECT(s), "ddev-exact-unmap-remove",
                              vtd_get_exact_unmap_remove,
                              vtd_set_exact_unmap_remove);
@@ -4732,6 +4735,7 @@ static void vtd_realize(DeviceState *dev, Error **errp)
     object_property_add_bool(OBJECT(s), "ddev-notify-context-cache",
                              vtd_get_notify_context_cache,
                              vtd_set_notify_context_cache);
+#endif
 }
 
 static void vtd_class_init(ObjectClass *klass, void *data)

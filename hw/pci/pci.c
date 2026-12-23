@@ -69,8 +69,10 @@ static void pcibus_reset_hold(Object *obj, ResetType type);
 static bool pcie_has_upstream_port(PCIDevice *dev);
 
 static Property pci_props[] = {
+#ifdef CONFIG_GVM
     DEFINE_PROP_BOOL("ddev-aggregate", PCIDevice, ddev_aggregate, false),
     DEFINE_PROP_INT32("ddev-numa-node", PCIDevice, ddev_numa_node, -1),
+#endif
     DEFINE_PROP_PCI_DEVFN("addr", PCIDevice, devfn, -1),
     DEFINE_PROP_STRING("romfile", PCIDevice, romfile),
     DEFINE_PROP_UINT32("romsize", PCIDevice, romsize, UINT32_MAX),

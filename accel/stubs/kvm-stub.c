@@ -144,3 +144,8 @@ int kvm_gvm_time_data_publish(const struct kvm_gvm_time_data *p)
 {
     return -ENOSYS;
 }
+
+bool kvm_gvm_supported(bool shm, bool tcp)
+{
+    return false;
+}

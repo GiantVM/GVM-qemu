@@ -2134,6 +2134,7 @@ RAMBlock *qemu_ram_alloc_shmem(ram_addr_t size, uint32_t ram_flags,
                                MemoryRegion *mr, const char *shm_path,
                                Error **errp)
 {
+#ifdef CONFIG_GVM
     void *host = gvm_shm_map_ram(memory_region_name(mr), size);
     if (host == MAP_FAILED) goto err;
     return qemu_ram_alloc_from_ptr(size, host, mr, errp);
@@ -2141,6 +2142,11 @@ RAMBlock *qemu_ram_alloc_shmem(ram_addr_t size, uint32_t ram_flags,
 err:
     error_setg_errno(errp, errno, "cannot set up shared memory");
     return NULL;
+#else
+    error_setg(errp, "GiantVM shared RAM requires --enable-gvm");
+    return NULL;
+#endif
+
 }
 
 RAMBlock *qemu_ram_alloc_resizeable(ram_addr_t size, ram_addr_t maxsz,

@@ -936,6 +936,11 @@ struct kvm_enable_cap {
 #define KVM_CAP_GUEST_MEMFD 234
 #define KVM_CAP_VM_TYPES 235
 #define KVM_CAP_X86_DSM 236
+/* GiantVM private KVM_CHECK_EXTENSION: supported per-VM backends. */
+#define KVM_CAP_GVM_TRANSPORTS 0x47564d01
+#define KVM_GVM_CAP_TCP        (1U << 0)
+#define KVM_GVM_CAP_RDMA       (1U << 1)
+#define KVM_GVM_CAP_SHM        (1U << 2)
 
 struct kvm_irq_routing_irqchip {
 	__u32 irqchip;

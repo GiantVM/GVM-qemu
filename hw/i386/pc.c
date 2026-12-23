@@ -831,13 +831,13 @@ void pc_memory_init(PCMachineState *pcms,
     hwaddr maxphysaddr, maxusedaddr;
     hwaddr cxl_base, cxl_resv_end = 0;
     X86CPU *cpu = X86_CPU(first_cpu);
-    struct kvm_dsm_params params;
 
     assert(machine->ram_size == x86ms->below_4g_mem_size +
                                 x86ms->above_4g_mem_size);
 
     linux_boot = (machine->kernel_filename != NULL);
 
+#ifdef CONFIG_GVM
     if (machine->shm_path) {
         struct kvm_gvm_shm shared = {
             .fd = gvm_shm_session_fd(),
@@ -853,31 +853,29 @@ void pc_memory_init(PCMachineState *pcms,
     }
     /* Start DSM */
     if (machine->local_cpus != machine->smp.cpus && !machine->shm_path) {
-        if (kvm_enabled() && kvm_check_extension(kvm_state, KVM_CAP_X86_DSM)) {
-            params.dsm_index = machine->local_cpu_start_index / machine->local_cpus;
-            params.cluster_iplist = (void *) get_cluster_iplist(&params.cluster_iplist_len);
-            uint32_t method = gvm_transport_tcp ? KVM_DSM_TRANSPORT_TCP :
-                                                KVM_DSM_TRANSPORT_RDMA;
-            int ret = kvm_vm_ioctl(kvm_state, KVM_DSM_SET_TRANSPORT, &method);
-            if (ret < 0) {
-                error_report("Select KVM DSM method=%s failed: %s; load KVM "
-                             "with runtime transport support",
-                             gvm_transport_method(), strerror(-ret));
-                exit(EXIT_FAILURE);
-            }
-            ret = kvm_vm_ioctl(kvm_state, KVM_DSM_ENABLE, &params);
-            if (ret < 0) {
-                error_report("Enable kernel DSM failed: %s", strerror(-ret));
-                exit(EXIT_FAILURE);
-            }
-            printf("start kvm dsm server, total memory size: %lu\n",
-                    machine->ram_size);
-        } else {
-            error_report("Could not start distributed QEMU: DSM not supported.");
+        struct kvm_dsm_params params = { 0 };
+
+        params.dsm_index = machine->local_cpu_start_index / machine->local_cpus;
+        params.cluster_iplist = (void *) get_cluster_iplist(&params.cluster_iplist_len);
+        uint32_t method = gvm_transport_tcp ? KVM_DSM_TRANSPORT_TCP :
+                                            KVM_DSM_TRANSPORT_RDMA;
+        int ret = kvm_vm_ioctl(kvm_state, KVM_DSM_SET_TRANSPORT, &method);
+        if (ret < 0) {
+            error_report("Select KVM DSM method=%s failed: %s; load KVM "
+                         "with runtime transport support",
+                         gvm_transport_method(), strerror(-ret));
             exit(EXIT_FAILURE);
         }
+        ret = kvm_vm_ioctl(kvm_state, KVM_DSM_ENABLE, &params);
+        if (ret < 0) {
+            error_report("Enable kernel DSM failed: %s", strerror(-ret));
+            exit(EXIT_FAILURE);
+        }
+        printf("start kvm dsm server, total memory size: %lu\n",
+                machine->ram_size);
     }
 
+#endif
     /*
      * The HyperTransport range close to the 1T boundary is unique to AMD
      * hosts with IOMMUs enabled. Restrict the ram-above-4g relocation

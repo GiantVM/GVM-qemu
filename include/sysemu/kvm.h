@@ -20,6 +20,7 @@
 #include "qemu/accel.h"
 #include "qom/object.h"
 
+bool kvm_gvm_supported(bool shm, bool tcp);
 struct kvm_gvm_time_data;
 int kvm_gvm_time_data_publish(const struct kvm_gvm_time_data *p);
 struct kvm_gvm_pvtime;

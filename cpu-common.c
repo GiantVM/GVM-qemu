@@ -453,4 +453,8 @@ void cpu_breakpoint_remove_all(CPUState *cpu, int mask)
     }
 }
 
+#ifdef CONFIG_GVM
 #include "interrupt-router.c"
+#else
+#include "interrupt-router-stub.c"
+#endif

@@ -232,6 +232,7 @@ static const struct {
 };
 
 /* add option local-cpu */
+#ifdef CONFIG_GVM
 static QemuOptsList qemu_local_cpu_opts = {
     .name = "local-cpu",
     .implied_opt_name = "cpus",
@@ -255,6 +256,7 @@ static QemuOptsList qemu_local_cpu_opts = {
     },
 };
 
+#endif
 static QemuOptsList qemu_rtc_opts = {
     .name = "rtc",
     .head = QTAILQ_HEAD_INITIALIZER(qemu_rtc_opts.head),
@@ -2792,66 +2794,101 @@ void qmp_x_exit_preconfig(Error **errp)
     }
 }
 
-static void qemu_init_distributed(MachineState *ms)
+#ifdef CONFIG_GVM
+/* Parse both spellings before initializing any backend. Option order must
+ * not change the transport used by KVM and the QEMU routers. */
+static const char *gvm_method;
+
+static void gvm_select_transport(const char *method)
 {
-    ms->shm_path = NULL;
-    ms->local_cpus = -1;
-    ms->local_cpu_start_index = 0;
-    ms->qemu_nums = 0;
-    ms->cluster_iplist = NULL;
-    
-    smp_cpus = ms->smp.cpus;
-    ms->shm_path = shm_path;
-    if (local_cpus == -1) {
-        ms->local_cpus = local_cpus = ms->smp.cpus;
+    if (strcmp(method, "tcp") && strcmp(method, "rdma") &&
+        strcmp(method, "shm")) {
+        error_report("invalid GiantVM transport '%s' (expected tcp, rdma or shm)",
+                     method);
+        exit(EXIT_FAILURE);
     }
-    else {
-        ms->local_cpus = local_cpus;
+    if (gvm_method && strcmp(gvm_method, method)) {
+        error_report("conflicting GiantVM transports '%s' and '%s'",
+                     gvm_method, method);
+        exit(EXIT_FAILURE);
     }
-    ms->local_cpu_start_index = local_cpu_start_index;
-    ms->cluster_iplist = cluster_iplist;
-    if (local_cpus <= 0) {
-        error_report("local-cpu cpus must be positive");
-        exit(1);
-    }
-    ms->qemu_nums = (ms->smp.cpus + ms->local_cpus - 1) / local_cpus;
-    if (gvm_transport_shm && !shm_path) {
-        error_report("method=shm requires -shm-path"); exit(1);
-    }
-    if (shm_path) {
-        if (ms->local_cpus <= 0 || ms->smp.cpus != 2 * ms->local_cpus ||
-            (ms->local_cpu_start_index != 0 &&
-             ms->local_cpu_start_index != ms->local_cpus)) {
-            error_report("-shm-path requires two equal, non-overlapping CPU groups");
-            exit(1);
-        }
-        gvm_shm_init(shm_path, ms->local_cpu_start_index / ms->local_cpus,
-                     ms->qemu_nums, ms->ram_size, ms->smp.cpus, ms->local_cpus);
-        gvm_transport_tcp = true; /* Reuse framing, never create TCP sockets. */
-    }
-
-
-     if (local_cpus > ms->smp.cpus) {
-        error_report("Number of local SMP CPUs requested (%d) exceeds "
-				"smp CPUs (%d) ",
-                local_cpus, ms->smp.cpus);
-        exit(1);
-    }
-    if (local_cpu_start_index + local_cpus > ms->smp.cpus) {
-        error_report("Last Index of local SMP CPUs requested (%d) exceeds "
-				"Last Index of smp CPUs (%d) ",
-                     local_cpu_start_index + local_cpus - 1, ms->smp.cpus - 1);
-        exit(1);
-    }
-    if (local_cpu_start_index % local_cpus != 0) {
-        error_report("Start Index of local SMP CPUs requested (%d) not aligned "
-				"with Local CPU Number requested (%d)",
-                     local_cpu_start_index, local_cpus);
-        exit(1);
-    }
-    // printf("QEMU nums: %d, Total CPU nums: %d, CPU per QEMU: %d\n", ms->qemu_nums, ms->smp.cpus, ms->local_cpus);
+    gvm_method = method;
 }
 
+static void qemu_init_distributed(MachineState *ms)
+{
+    uint32_t hosts;
+
+    smp_cpus = ms->smp.cpus;
+    if (local_cpus == -1) {
+        if (gvm_method || shm_path) {
+            error_report("-gvm-transport and -shm-path require -local-cpu");
+            exit(EXIT_FAILURE);
+        }
+        /* Plain QEMU: no GiantVM capability, router or peer required. */
+        ms->local_cpus = local_cpus = smp_cpus;
+        ms->local_cpu_start_index = 0;
+        ms->qemu_nums = 1;
+        return;
+    }
+    if (local_cpus <= 0 || local_cpus > smp_cpus ||
+        smp_cpus % local_cpus || local_cpu_start_index < 0 ||
+        local_cpu_start_index > smp_cpus - local_cpus ||
+        local_cpu_start_index % local_cpus) {
+        error_report("-local-cpu requires equal, aligned CPU groups within -smp");
+        exit(EXIT_FAILURE);
+    }
+    ms->local_cpus = local_cpus;
+    ms->local_cpu_start_index = local_cpu_start_index;
+    ms->cluster_iplist = cluster_iplist;
+    ms->qemu_nums = smp_cpus / local_cpus;
+    ms->shm_path = shm_path;
+    get_cluster_iplist(&hosts);
+    if (hosts != ms->qemu_nums) {
+        error_report("-local-cpu requires one address per CPU group (%d)",
+                     ms->qemu_nums);
+        exit(EXIT_FAILURE);
+    }
+    if (shm_path) {
+        gvm_select_transport("shm");
+    }
+    if (!gvm_method) {
+        gvm_select_transport("rdma");
+    }
+    gvm_transport_shm = !strcmp(gvm_method, "shm");
+    /* SHM reuses the framed protocol without creating TCP sockets. */
+    gvm_transport_tcp = gvm_transport_shm || !strcmp(gvm_method, "tcp");
+    if (gvm_transport_shm && !shm_path) {
+        error_report("-gvm-transport shm requires -shm-path");
+        exit(EXIT_FAILURE);
+    }
+    if (shm_path && ms->qemu_nums != 2) {
+        error_report("-shm-path requires two equal CPU groups");
+        exit(EXIT_FAILURE);
+    }
+    if (!kvm_enabled()) {
+        error_report("-local-cpu requires the KVM accelerator");
+        exit(EXIT_FAILURE);
+    }
+    if (!kvm_gvm_supported(shm_path != NULL, gvm_transport_tcp)) {
+        error_report("-local-cpu: KVM does not support GiantVM method=%s",
+                     gvm_transport_method());
+        exit(EXIT_FAILURE);
+    }
+    if (shm_path) {
+        gvm_shm_init(shm_path, local_cpu_start_index / local_cpus,
+                     ms->qemu_nums, ms->ram_size, smp_cpus, local_cpus);
+    }
+}
+
+#else
+static void qemu_init_distributed(MachineState *ms)
+{
+    ms->local_cpus = local_cpus = smp_cpus = ms->smp.cpus;
+    ms->qemu_nums = 1;
+}
+
+#endif
 void qemu_init(int argc, char **argv)
 {
     QemuOpts *opts;
@@ -2894,7 +2931,9 @@ void qemu_init(int argc, char **argv)
     qemu_add_opts(&qemu_semihosting_config_opts);
     qemu_add_opts(&qemu_fw_cfg_opts);
     qemu_add_opts(&qemu_action_opts);
+#ifdef CONFIG_GVM
     qemu_add_opts(&qemu_local_cpu_opts);
+#endif
     qemu_add_run_with_opts();
     module_call_init(MODULE_INIT_OPTS);
 
@@ -3703,6 +3742,10 @@ void qemu_init(int argc, char **argv)
             case QEMU_OPTION_nouserconfig:
                 /* Nothing to be parsed here. Especially, do not error out below. */
                 break;
+#ifdef CONFIG_GVM
+            case QEMU_OPTION_gvm_transport:
+                gvm_select_transport(optarg);
+                break;
             case QEMU_OPTION_local_cpu:
                 opts = qemu_opts_parse_noisily(qemu_find_opts("local-cpu"),
                                                optarg, false);
@@ -3711,15 +3754,19 @@ void qemu_init(int argc, char **argv)
                 }
                 {
                     const char *method = qemu_opt_get(opts, "method");
-                    if (method && strcmp(method, "tcp") && strcmp(method, "rdma") && strcmp(method, "shm")) {
-                        error_report("local-cpu method must be tcp, rdma or shm");
-                        exit(1);
+                    uint64_t count = qemu_opt_get_number(opts, "cpus", 1);
+                    uint64_t start = qemu_opt_get_number(opts, "start", 0);
+
+                    if (method) {
+                        gvm_select_transport(method);
                     }
-                    gvm_transport_shm = method && !strcmp(method, "shm");
-                    gvm_transport_tcp = method && (!strcmp(method, "tcp") || gvm_transport_shm);
+                    if (!count || count > INT_MAX || start > INT_MAX) {
+                        error_report("invalid -local-cpu cpus or start");
+                        exit(EXIT_FAILURE);
+                    }
+                    local_cpus = count;
+                    local_cpu_start_index = start;
                 }
-                local_cpus = qemu_opt_get_number(opts, "cpus", 1);
-                local_cpu_start_index = qemu_opt_get_number(opts, "start", 0);
                 cluster_iplist = qemu_opt_get(opts, "iplist");
                 if (parse_cluster_iplist(cluster_iplist)) {
                     error_report("iplist parse failed");
@@ -3732,6 +3779,7 @@ void qemu_init(int argc, char **argv)
             case QEMU_OPTION_debug:
                 /* Need to do: debug */
                 break;
+#endif
 #if defined(CONFIG_POSIX)
             case QEMU_OPTION_runas:
                 warn_report("-runas is deprecated, use '-run-with user=...' instead");
