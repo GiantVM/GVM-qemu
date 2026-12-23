@@ -1863,16 +1863,19 @@ static bool ddev_pci_ecam(hwaddr addr, uint8_t *data, unsigned size, bool write)
     BQL_LOCK_GUARD();
     host = (PCIExpressHost *)object_dynamic_cast(OBJECT(BUS(root_bus)->parent),
                                                  TYPE_PCIE_HOST_BRIDGE);
-    if (!host || host->base_addr == PCIE_BASE_ADDR_UNMAPPED ||
-        addr < host->base_addr || addr - host->base_addr >= host->size) {
+    /* GPEX maps an alias of the ECAM region without setting base_addr. */
+    if (!host || (host->base_addr != PCIE_BASE_ADDR_UNMAPPED &&
+                  (addr < host->base_addr ||
+                   addr - host->base_addr >= host->size))) {
         return false;
     }
     section = memory_region_find(get_system_memory(), addr, size);
     memory_region_unref(section.mr);
-    if (section.mr != &host->mmio) {
+    if (section.mr != &host->mmio ||
+        int128_lt(section.size, int128_make64(size))) {
         return false;
     }
-    offset = addr - host->base_addr;
+    offset = section.offset_within_region;
     reg = PCIE_MMCFG_CONFOFFSET(offset);
     dev = pci_find_device(root_bus, PCIE_MMCFG_BUS(offset),
                           PCIE_MMCFG_DEVFN(offset));
