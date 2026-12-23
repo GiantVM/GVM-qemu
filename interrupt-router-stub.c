@@ -4,12 +4,10 @@
 #include "interrupt-router.h"
 #include "migration/gvm-private-io.h"
 
-QemuMutex ipi_mutex;
 QemuMutex io_forwarding_mutex;
 
 void start_io_router(void)
 {
-    qemu_mutex_init(&ipi_mutex);
     qemu_mutex_init(&io_forwarding_mutex);
 }
 
@@ -21,10 +19,6 @@ void eoi_forwarding(int isrv)
 {
 }
 
-void init_level_deassert_forwarding(int cpu_index)
-{
-}
-
 void ioapic_irq_forwarding(int irq, int level)
 {
 }
@@ -33,15 +27,7 @@ void ioapic_router_forwarding(struct kvm_irq_routing *routing)
 {
 }
 
-void irq_forwarding(int cpu_index, int vector_num, int trigger_mode)
-{
-}
-
 void kvmclock_fetching(uint64_t *kvmclock)
-{
-}
-
-void lapic_forwarding(int cpu_index, hwaddr addr, uint32_t val)
 {
 }
 
@@ -60,10 +46,6 @@ void reset_forwarding(void)
 }
 
 void shutdown_forwarding(void)
-{
-}
-
-void special_interrupt_forwarding(int cpu_index, int mask)
 {
 }
 

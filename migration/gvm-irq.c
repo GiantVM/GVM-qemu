@@ -41,6 +41,10 @@ static void start_links(unsigned node, bool notify)
         rdma ? 0x49525103 : 0x49525102, node, n, ms->smp.cpus,
         kvm_irqchip_is_split(),
     };
+    /* Both kernels must agree on the ordered APIC-base message. */
+    if (kvm_check_extension(kvm_state, KVM_CAP_GVM_IRQ_APIC_BASE) > 0) {
+        hello.version ^= 0x20000;
+    }
     if (notify) {
         hello.version ^= 0x10000;
     }

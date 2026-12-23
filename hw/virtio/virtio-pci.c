@@ -1218,16 +1218,6 @@ static bool virtio_pci_query_guest_notifiers(DeviceState *d)
 
 static bool virtio_pci_use_irqfd(VirtIOPCIProxy *proxy)
 {
-    /*
-     * Keep ioeventfd kicks, but dispatch aggregated SCSI completions via
-     * the virtio guest notifier and normal MSI-X injection. Direct irqfd
-     * delivery can strand requests targeting another owner's vCPU.
-     * Use the same policy when the guest reprograms a live vector.
-     */
-    if (proxy->pci_dev.ddev_aggregate && ddev_pci_enabled() &&
-        object_dynamic_cast(OBJECT(proxy), "virtio-scsi-pci")) {
-        return false;
-    }
     return msix_enabled(&proxy->pci_dev) && kvm_msi_via_irqfd_enabled() &&
            !ddev_pci_userspace_msi();
 }

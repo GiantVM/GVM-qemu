@@ -96,16 +96,18 @@ with ``ddev-aggregate=on``. Avoid repeating a formerly replicated endpoint
 on every owner unless you intend to create multiple guest devices.
 
 With KVM IRQ links, KVM routes MSI and MSI-X messages to local or remote
-vCPUs. SHM and legacy hosts retain userspace MSI delivery. INTx uses
+vCPUs. Each owner maintains its own GSI routes for local irqfds. With
+KVM_CAP_GVM_IRQ_APIC_BASE, KVM replicates guest APIC base changes over
+the same ordered link as LAPIC routing updates. Use matching kernel
+capabilities and QEMU versions on every owner.
+
+SHM and legacy hosts retain userspace MSI delivery. INTx uses
 the primary IOAPIC. No private I/O or VFIO options are needed here.
 
-Aggregated virtio-scsi keeps the normal queue count and ioeventfd
-settings. QEMU handles guest completion notifications and injects MSI-X
-through the normal interrupt route instead of binding the event directly
-to an irqfd. Use matching QEMU versions for PCI address acknowledgements
-and PCIe bridge synchronization.
+Aggregated virtio-scsi uses the same irqfd and MSI-X selection as other
+virtio-pci devices. Keep the native queue count and ioeventfd settings.
 
-Cross-owner virtqueue notifications
+Cross-owner queue notifications
 ------------------------------------
 
 When all owners advertise KVM_CAP_GVM_IOEVENTFD and aggregate PCI devices,
@@ -127,8 +129,16 @@ The owner signals the original eventfd. Removing the remote rule waits for
 in-flight bus writers and a FIFO acknowledgement before releasing the
 eventfd reference. A failed link or an unconfirmed registration stops the
 VM. No outstanding write is retried. Shared memory, missing kernel support
-and devices with ioeventfd disabled retain userspace forwarding. NVMe
-doorbells and DMA are outside this mechanism.
+and devices with ioeventfd disabled retain userspace forwarding.
+
+For aggregated NVMe, the standard QEMU property ``ioeventfd=on`` enables
+the same mechanism once the guest configures the Doorbell Buffer (DBBUF).
+For example, use ``-device nvme,drive=data,serial=NVME0,ioeventfd=on``.
+Only I/O submission and completion queues with shadow doorbells can use
+these notifications. The controller reads the queue position from guest
+memory. Admin doorbells and ordinary MMIO doorbells still pass their
+values to QEMU. The default remains ``ioeventfd=off``. Queue notifications
+do not transfer DMA data or change guest memory coherence.
 
 For a four-vCPU guest with the Q35 placement above, include
 ``tests/gvm/ioeventfd-rebind.sh`` in the disposable initramfs and run it

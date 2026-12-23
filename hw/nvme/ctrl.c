@@ -4693,6 +4693,10 @@ static int nvme_init_cq_ioeventfd(NvmeCQueue *cq)
         return ret;
     }
 
+#ifdef CONFIG_GVM
+    /* Only non-admin queues with a shadow doorbell reach this path. */
+    cq->notifier.gvm_queue = PCI_DEVICE(n)->ddev_aggregate;
+#endif
     event_notifier_set_handler(&cq->notifier, nvme_cq_notifier);
     memory_region_add_eventfd(&n->iomem,
                               0x1000 + offset, 4, false, 0, &cq->notifier);
@@ -4722,6 +4726,10 @@ static int nvme_init_sq_ioeventfd(NvmeSQueue *sq)
         return ret;
     }
 
+#ifdef CONFIG_GVM
+    /* Only non-admin queues with a shadow doorbell reach this path. */
+    sq->notifier.gvm_queue = PCI_DEVICE(n)->ddev_aggregate;
+#endif
     event_notifier_set_handler(&sq->notifier, nvme_sq_notifier);
     memory_region_add_eventfd(&n->iomem,
                               0x1000 + offset, 4, false, 0, &sq->notifier);

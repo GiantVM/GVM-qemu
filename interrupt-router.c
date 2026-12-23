@@ -5,7 +5,6 @@
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "qemu/error-report.h"
-#include "hw/i386/apic.h"
 #include "hw/intc/ioapic.h"
 #include "hw/i386/kvm/clock.h"
 #include "hw/core/cpu.h"
@@ -23,7 +22,6 @@
 
 // #define RDMA_DEBUG
 
-#define		APIC_ICR_BUSY		0x01000
 
 #ifdef RDMA_DEBUG
 #define debugf(...) printf(__VA_ARGS__)
@@ -38,14 +36,11 @@
 enum forward_type {
     PIO = 1,
     MMIO,
-    LAPIC,
-    SPECIAL_INT,
-    SIPI,
+    /* Preserve wire IDs formerly used by the userspace LAPIC. */
+    SIPI = 5,
     X2APIC,
     APIC_BASE,
-    INIT_LEVEL_DEASSERT,
-    FIXED_INT,
-    IOAPIC_INI,
+    IOAPIC_INI = 10,
     IOAPIC,
     KVMCLOCK,
     INI_ROUTER,
@@ -205,7 +200,6 @@ int ddev_pci_directory_push(unsigned peer, uint64_t serial, unsigned device_id,
     return ddev_notify(peer, DDEV_DIRECTORY_UPDATE, &update, sizeof(update));
 }
 
-QemuMutex ipi_mutex;
 QemuMutex io_forwarding_mutex;
 
 static uint32_t router_hosts_num = 0;
@@ -403,21 +397,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         break;
     }
     
-    case LAPIC: {
-        hwaddr addr = *(hwaddr*)ptr;
-        ptr += sizeof(hwaddr);
-        uint32_t val = *(uint32_t*)ptr;
-        
-        apic_lapic_write(current_cpu, addr, val);
-        break;
-    }
-    
-    case SPECIAL_INT: {
-        int mask = *(int*)ptr;
-        cpu_interrupt(current_cpu, mask);
-        break;
-    }
-    
     case SIPI: {
         uint32_t val = *(uint32_t*)ptr;
         ptr += sizeof(uint32_t);
@@ -429,26 +408,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         if (ret < 0) {
             error_report("KVM DSM IPI fail");
         }
-        printf("SIPI received: cpu_index=%d, val=0x%08x, val2=0x%08x, dest_id=%d\n",
-               cpu_index, val, val2,dest_id);
-        
-         /* 回复 SIPI 响应 */
-        // if (val == 0x300) {
-        //         //     if (delivery_mode == 0x500 || delivery_mode == 0x600)
-        //     {
-        //          /* 回复 SIPI 响应 */
-        //         uint32_t response = 99;
-        //         rdma_router_send_response(peer_id, SIPI, hdr->sequence, 
-        //                                 &response, sizeof(response));
-        //     }
-        // }
-        // else if (val == 0x310)
-        // {
-        //     uint32_t response = 99;
-        //     rdma_router_send_response(peer_id, SIPI, hdr->sequence, 
-        //                             &response, sizeof(response));
-        // }
-        
         break;
     }
     
@@ -472,20 +431,6 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         if (ret < 0) {
             error_report("KVM DSM APIC_BASE fail");
         }
-        break;
-    }
-    
-    case INIT_LEVEL_DEASSERT: {
-        apic_init_level_deassert(current_cpu);
-        break;
-    }
-    
-    case FIXED_INT: {
-        int vector_num = *(int*)ptr;
-        ptr += sizeof(int);
-        int trigger_mode = *(int*)ptr;
-        
-        apic_set_irq_detour(current_cpu, vector_num, trigger_mode);
         break;
     }
     
@@ -633,7 +578,6 @@ void start_io_router(void)
     MachineState *ms = MACHINE(qdev_get_machine());
     
     qemu_mutex_init(&io_forwarding_mutex);
-    qemu_mutex_init(&ipi_mutex);
     
     if (ms->local_cpus == ms->smp.cpus) {
         printf("Single QEMU instance, router not needed\n");
@@ -816,66 +760,9 @@ void mmio_forwarding(hwaddr addr, MemTxAttrs attrs, uint8_t *data,
     qemu_mutex_unlock(&io_forwarding_mutex);
 }
 
-void lapic_forwarding(int cpu_index, hwaddr addr, uint32_t val)
-{
-    
-    qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] LAPIC forwarding: cpu_index=%d, addr=0x%llx, val=0x%08x\n",
-           cpu_index, (unsigned long long)addr, val);
-    MachineState *ms = MACHINE(qdev_get_machine());
-    
-    /* 准备消息数据 */
-    size_t data_size = sizeof(int32_t) + sizeof(hwaddr) + sizeof(uint32_t);
-    uint8_t *msg_data = g_malloc(data_size);
-    
-    uint8_t *ptr = msg_data;
-    *(int32_t*)ptr = cpu_index;
-    ptr += sizeof(int32_t);
-    *(hwaddr*)ptr = addr;
-    ptr += sizeof(hwaddr);
-    *(uint32_t*)ptr = val;
-    
-    /* 广播到所有其他 QEMU 实例 */
-    for (int i = 0; i < ms->qemu_nums; i++) {
-        if (i == ms->local_cpu_start_index / ms->local_cpus) {
-            continue;
-        }
-        rdma_router_send_request(i, LAPIC, msg_data, data_size, NULL, NULL);
-    }
-    
-    g_free(msg_data);
-    qemu_mutex_unlock(&io_forwarding_mutex);
-}
-
-void special_interrupt_forwarding(int cpu_index, int mask)
-{
-    qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] Special interrupt forwarding: cpu_index=%d, mask=0x%08x\n",
-           cpu_index, mask);
-    MachineState *ms = MACHINE(qdev_get_machine());
-    int target_qemu = cpu_index / ms->local_cpus;
-    
-    /* 准备消息数据 */
-    size_t data_size = sizeof(int32_t) + sizeof(int);
-    uint8_t *msg_data = g_malloc(data_size);
-    
-    uint8_t *ptr = msg_data;
-    *(int32_t*)ptr = cpu_index;
-    ptr += sizeof(int32_t);
-    *(int*)ptr = mask;
-    
-    rdma_router_send_request(target_qemu, SPECIAL_INT, msg_data, data_size, 
-                            NULL, NULL);
-    
-    g_free(msg_data);
-    qemu_mutex_unlock(&io_forwarding_mutex);
-}
-
 void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2,uint32_t dest_id)
 {
     qemu_mutex_lock(&io_forwarding_mutex);
-    // printf("[RDMA Router] Startup forwarding: cpu_index=%d, val=0x%08x, val2=0x%08x\n",
-    //        cpu_index, val, val2);
     MachineState *ms = MACHINE(qdev_get_machine());
     
     /* 准备消息数据 */
@@ -894,7 +781,6 @@ void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2,uint32_t dest
     for (int i = 0; i < ms->qemu_nums; i++) {
         /* The wire ID is an APIC ID and may have topology holes. */
         if (i == ms->local_cpu_start_index / ms->local_cpus) {
-            // kvm_dipi_forwarding(cpu_index, val, val2,dest_id);
             continue;
         }
         else
@@ -965,53 +851,6 @@ void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data) 
         }
         rdma_router_send_request(i, APIC_BASE, msg_data, data_size, NULL, NULL);
     }
-    
-    g_free(msg_data);
-    qemu_mutex_unlock(&io_forwarding_mutex);
-}
-
-void init_level_deassert_forwarding(int cpu_index)
-{
-    qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] INIT_LEVEL_DEASSERT forwarding: cpu_index=%d\n",
-           cpu_index);
-    MachineState *ms = MACHINE(qdev_get_machine());
-    int target_qemu = cpu_index / ms->local_cpus;
-    
-    /* 准备消息数据 */
-    size_t data_size = sizeof(int32_t);
-    uint8_t *msg_data = g_malloc(data_size);
-    
-    *(int32_t*)msg_data = cpu_index;
-    
-    rdma_router_send_request(target_qemu, INIT_LEVEL_DEASSERT, msg_data, data_size, 
-                            NULL, NULL);
-    
-    g_free(msg_data);
-    qemu_mutex_unlock(&io_forwarding_mutex);
-}
-
-void irq_forwarding(int cpu_index, int vector_num, int trigger_mode)
-{
-    qemu_mutex_lock(&io_forwarding_mutex);
-    debugf("[RDMA Router] IRQ forwarding: cpu_index=%d, vector_num=%d, trigger_mode=%d\n",
-           cpu_index, vector_num, trigger_mode);
-    MachineState *ms = MACHINE(qdev_get_machine());
-    int target_qemu = cpu_index / ms->local_cpus;
-    
-    /* 准备消息数据 */
-    size_t data_size = sizeof(int32_t) + sizeof(int) * 2;
-    uint8_t *msg_data = g_malloc(data_size);
-    
-    uint8_t *ptr = msg_data;
-    *(int32_t*)ptr = cpu_index;
-    ptr += sizeof(int32_t);
-    *(int*)ptr = vector_num;
-    ptr += sizeof(int);
-    *(int*)ptr = trigger_mode;
-    
-    rdma_router_send_request(target_qemu, FIXED_INT, msg_data, data_size, 
-                            NULL, NULL);
     
     g_free(msg_data);
     qemu_mutex_unlock(&io_forwarding_mutex);

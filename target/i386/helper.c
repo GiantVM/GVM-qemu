@@ -22,8 +22,6 @@
 #include "cpu.h"
 #include "exec/exec-all.h"
 #include "sysemu/runstate.h"
-#include "interrupt-router.h"
-
 #ifndef CONFIG_USER_ONLY
 #include "sysemu/hw_accel.h"
 #include "monitor/monitor.h"
@@ -596,21 +594,12 @@ void do_cpu_init(X86CPU *cpu)
     CPUState *cs = CPU(cpu);
     CPUX86State *env = &cpu->env;
     CPUX86State *save = g_new(CPUX86State, 1);
-    if (smp_cpus != local_cpus) {
-        qemu_mutex_lock(&ipi_mutex);
-    }
-
     int sipi = cs->interrupt_request & CPU_INTERRUPT_SIPI;
 
     *save = *env;
 
     cpu_reset(cs);
     cs->interrupt_request = sipi;
-
-    if (smp_cpus != local_cpus) {
-        qemu_mutex_unlock(&ipi_mutex);
-    }   
-
     memcpy(&env->start_init_save, &save->start_init_save,
            offsetof(CPUX86State, end_init_save) -
            offsetof(CPUX86State, start_init_save));

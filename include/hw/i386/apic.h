@@ -1,7 +1,6 @@
 #ifndef APIC_H
 #define APIC_H
 
-#include "exec/hwaddr.h"
 
 /* apic.c */
 void apic_set_max_apic_id(uint32_t max_apic_id);
@@ -22,12 +21,6 @@ int apic_get_highest_priority_irr(DeviceState *dev);
 int apic_msr_read(int index, uint64_t *val);
 int apic_msr_write(int index, uint64_t val);
 bool is_x2apic_mode(DeviceState *d);
-
-/* handle remote interrupt */
-void apic_init_level_deassert(CPUState *cpu);
-void apic_lapic_write(CPUState *cpu, hwaddr addr, uint32_t val);
-void apic_set_irq_detour(CPUState *cpu, int vector_num, int trigger_mode);
-void apic_startup(CPUState *cpu, int vector_num);
 
 /* pc.c */
 DeviceState *cpu_get_current_apic(void);
