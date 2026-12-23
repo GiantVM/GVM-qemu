@@ -26,6 +26,10 @@
 #include "qemu/module.h"
 #include "sysemu/kvm.h"
 #include "sysemu/runstate.h"
+#ifdef CONFIG_GVM
+#include "sysemu/runstate-action.h"
+#include "gvm/gvm-transport.h"
+#endif
 #include "kvm_arm.h"
 #include "gicv3_internal.h"
 #include "vgic_common.h"
@@ -765,6 +769,18 @@ static void vm_change_state_handler(void *opaque, bool running,
     if (running) {
         return;
     }
+
+#ifdef CONFIG_GVM
+    /*
+     * Distributed virt runs without ITS. On final poweroff a peer may
+     * already have closed the IRQ link and KVM marked this VM dead.
+     * There are no LPI tables to save. Keep pause and migration intact.
+     */
+    if (state == RUN_STATE_SHUTDOWN && shutdown_action == SHUTDOWN_ACTION_POWEROFF &&
+        qatomic_read(&gvm_transport_stopping)) {
+        return;
+    }
+#endif
 
     ret = kvm_device_access(s->dev_fd, KVM_DEV_ARM_VGIC_GRP_CTRL,
                            KVM_DEV_ARM_VGIC_SAVE_PENDING_TABLES,
