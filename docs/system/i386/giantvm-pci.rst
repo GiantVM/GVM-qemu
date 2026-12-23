@@ -149,6 +149,27 @@ After a clean guest shutdown compare each kernel's ``kvm-gvm: notify``
 summary. Sent and received kick counts should match across peers. Packets
 may be fewer than kicks. The counters exclude local eventfd signals.
 
+DMA payloads
+------------
+
+On TCP and RDMA clusters with kernel interrupt links, QEMU checks
+``KVM_CAP_GVM_DMA`` at startup. Peers must agree on support. There is no
+guest driver or command-line option to install. Single-host VMs, SHM
+and hosts without the capability retain the original mapping path.
+
+For transient virtio-net, virtio-blk, virtio-scsi and block DMA buffers,
+KVM can pin locally owned, modified pages directly. For eligible remote
+buffers it can instead copy up to 64 KiB per request over the existing
+DSM connection. The owner checks the entire range before copying. Shared,
+pinned or mixed-ownership ranges can fall back to normal DSM. A failed
+transfer with uncertain completion stops the VM to avoid replaying writes.
+
+Network receive buffers commit only the initialized prefix before queue
+completion. Disk reads keep direct mappings to preserve unwritten bytes
+and allow buffer reuse. Persistent mappings and queue rings keep their
+existing semantics. Remote transfers still involve CPU copies and do not
+require one-sided RDMA or registration of guest RAM.
+
 Known limitations
 -----------------
 

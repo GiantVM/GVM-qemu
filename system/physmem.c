@@ -48,6 +48,7 @@
 #include "qemu/qemu-print.h"
 #include "qemu/log.h"
 #include "qemu/memalign.h"
+#include "qemu/units.h"
 #include "exec/memory.h"
 #include "exec/ioport.h"
 #include "sysemu/dma.h"
@@ -3278,20 +3279,114 @@ flatview_extend_translation(FlatView *fv, hwaddr addr,
     }
 }
 
-/* Map a physical memory region into a host virtual address.
- * May map a subset of the requested range, given by and returned in *plen.
- * May return NULL if resources needed to perform the mapping are exhausted.
- * Use only for reads OR writes - not for read-modify-write operations.
- * Use address_space_register_map_client() to know when retrying the map
- * operation is likely to succeed.
+/* Only short-lived scatter/gather buffers can use a snapshot. Ring caches,
+ * shared VMM mappings and device-owned persistent mappings stay direct.
  */
-void *address_space_map(AddressSpace *as,
-                        hwaddr addr,
-                        hwaddr *plen,
-                        bool is_write,
-                        MemTxAttrs attrs,
-                        bool dsm_pin,
-                        bool *is_dsm)
+typedef struct GvmDMAMap {
+    MemoryRegion *mr;
+    ram_addr_t offset;
+    void *ram;
+    hwaddr len;
+    bool write;
+} GvmDMAMap;
+
+G_LOCK_DEFINE_STATIC(gvm_dma_maps);
+static GHashTable *gvm_dma_maps;
+static size_t gvm_dma_bytes;
+
+static int gvm_dma_copy(void *ram, void *data, hwaddr len, bool write)
+{
+    struct kvm_dsm_memcpy copy = {
+        .write = write,
+        .host_virt_addr = (uintptr_t)ram,
+        .userspace_addr = (uintptr_t)data,
+        .length = len,
+    };
+
+    return kvm_vm_ioctl(kvm_state, KVM_GVM_DMA_COPY, &copy);
+}
+
+/* Return NULL to use the legacy pin, or the direct/staged mapping. */
+static void *gvm_dma_map(MemoryRegion *mr, ram_addr_t offset, void *ram,
+                         hwaddr len, bool write)
+{
+    struct kvm_dsm_mempin pin = {
+        .write = write,
+        .host_virt_addr = (uintptr_t)ram,
+        .length = len,
+    };
+    GvmDMAMap *map;
+    void *data;
+    int ret = kvm_vm_ioctl(kvm_state, KVM_GVM_DMA_TRY_PIN, &pin);
+
+    if (!ret) {
+        return ram;
+    }
+    if (ret != -EAGAIN) {
+        return NULL;
+    }
+
+    G_LOCK(gvm_dma_maps);
+    if (len > 64 * MiB - gvm_dma_bytes) {
+        G_UNLOCK(gvm_dma_maps);
+        return NULL;
+    }
+    gvm_dma_bytes += len;
+    G_UNLOCK(gvm_dma_maps);
+
+    data = qemu_memalign(TARGET_PAGE_SIZE, len);
+    if (write) {
+        /* RX returns the initialized prefix. Never expose allocator bytes. */
+        memset(data, 0, len);
+    } else {
+        ret = gvm_dma_copy(ram, data, len, false);
+        if (ret) {
+            error_report("GiantVM DMA read failed (%d)", ret);
+            exit(EXIT_FAILURE);
+        }
+    }
+    map = g_new(GvmDMAMap, 1);
+    *map = (GvmDMAMap) { mr, offset, ram, len, write };
+    G_LOCK(gvm_dma_maps);
+    if (!gvm_dma_maps) {
+        gvm_dma_maps = g_hash_table_new(g_direct_hash, g_direct_equal);
+    }
+    g_hash_table_insert(gvm_dma_maps, data, map);
+    G_UNLOCK(gvm_dma_maps);
+    return data;
+}
+
+static void gvm_dma_unmap(void *data, hwaddr len, bool write, hwaddr used)
+{
+    GvmDMAMap *map;
+
+    G_LOCK(gvm_dma_maps);
+    map = g_hash_table_lookup(gvm_dma_maps, data);
+    assert(map && map->write == write && len <= map->len && used <= len);
+    g_hash_table_remove(gvm_dma_maps, data);
+    G_UNLOCK(gvm_dma_maps);
+
+    if (write && used) {
+        int ret = gvm_dma_copy(map->ram, data, used, true);
+
+        if (ret) {
+            /* Never publish a completion after an ambiguous write. */
+            error_report("GiantVM DMA write failed (%d)", ret);
+            exit(EXIT_FAILURE);
+        }
+        invalidate_and_set_dirty(map->mr, map->offset, used);
+    }
+    memory_region_unref(map->mr);
+    qemu_vfree(data);
+    G_LOCK(gvm_dma_maps);
+    gvm_dma_bytes -= map->len;
+    G_UNLOCK(gvm_dma_maps);
+    g_free(map);
+}
+
+static void *address_space_map_internal(AddressSpace *as, hwaddr addr, hwaddr *plen,
+                                 bool is_write, MemTxAttrs attrs, bool dsm_pin,
+                                 bool *is_dsm, bool transient, bool writes_prefix)
 {
     hwaddr len = *plen;
     hwaddr l, xlat;
@@ -3355,13 +3450,50 @@ void *address_space_map(AddressSpace *as,
             .host_virt_addr = (__u64)ptr,
             .length = *plen,
         };
+        /*
+         * Block reads may reuse buffers and report a full length after a
+         * short read. Keep them direct to preserve untouched bytes without
+         * a remote pre-read. RX and single-byte status writes need no prefill.
+         */
+        if (ms->gvm_dma && transient &&
+            (!is_write || writes_prefix || *plen == 1)) {
+            void *mapping = gvm_dma_map(mr, xlat, ptr, *plen, is_write);
+
+            if (mapping) {
+                return mapping;
+            }
+        }
         ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMPIN, &pin);
         if (ret < 0) {
-            fprintf(stderr, "KVM_DSM_MEMPIN failed %d\n", ret);
+            error_report("KVM_DSM_MEMPIN failed %d", ret);
+            exit(EXIT_FAILURE);
         }
     }
 
     return ptr;
+}
+
+/* Map a physical memory region into a host virtual address.
+ * May map a subset of the requested range, given by and returned in *plen.
+ * May return NULL if resources needed to perform the mapping are exhausted.
+ * Use only for reads OR writes - not for read-modify-write operations.
+ * Use address_space_register_map_client() to know when retrying the map
+ * operation is likely to succeed.
+ */
+void *address_space_map(AddressSpace *as, hwaddr addr, hwaddr *plen,
+                        bool is_write, MemTxAttrs attrs, bool dsm_pin,
+                        bool *is_dsm)
+{
+    return address_space_map_internal(as, addr, plen, is_write, attrs,
+                                      dsm_pin, is_dsm, false, false);
+}
+
+void *address_space_map_payload(AddressSpace *as, hwaddr addr, hwaddr *plen,
+                                bool is_write, bool writes_prefix)
+{
+    return address_space_map_internal(as, addr, plen, is_write,
+                                      MEMTXATTRS_UNSPECIFIED, true, NULL,
+                                      true, writes_prefix);
 }
 
 /* Unmaps a memory region previously mapped by address_space_map().
@@ -3377,6 +3509,10 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
         MachineState *ms = MACHINE(qdev_get_machine());
 
         mr = memory_region_from_host(buffer, &addr1);
+        if (!mr && ms->gvm_dma && dsm_unpin) {
+            gvm_dma_unmap(buffer, len, is_write, access_len);
+            return;
+        }
         assert(mr != NULL);
         if (is_write) {
             invalidate_and_set_dirty(mr, addr1, access_len);

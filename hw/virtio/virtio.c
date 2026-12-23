@@ -1533,11 +1533,17 @@ static bool virtqueue_map_desc(VirtIODevice *vdev, unsigned int *p_num_sg,
         if (vdev->device_id != VIRTIO_ID_BLOCK ||
             !gvm_private_io_map(vdev->dma_as, pa, &len, is_write,
                                 &iov[num_sg].iov_base)) {
-            iov[num_sg].iov_base = dma_memory_map(vdev->dma_as, pa, &len,
-                                                 is_write ?
-                                                 DMA_DIRECTION_FROM_DEVICE :
-                                                 DMA_DIRECTION_TO_DEVICE,
-                                                 MEMTXATTRS_UNSPECIFIED);
+            if (vdev->device_id == VIRTIO_ID_BLOCK ||
+                vdev->device_id == VIRTIO_ID_NET ||
+                vdev->device_id == VIRTIO_ID_SCSI) {
+                iov[num_sg].iov_base = address_space_map_payload(
+                    vdev->dma_as, pa, &len, is_write,
+                    vdev->device_id == VIRTIO_ID_NET);
+            } else {
+                iov[num_sg].iov_base = dma_memory_map(
+                    vdev->dma_as, pa, &len, is_write ? DMA_DIRECTION_FROM_DEVICE :
+                    DMA_DIRECTION_TO_DEVICE, MEMTXATTRS_UNSPECIFIED);
+            }
         }
         if (!iov[num_sg].iov_base) {
             virtio_error(vdev, "virtio: bogus descriptor or out of resources");

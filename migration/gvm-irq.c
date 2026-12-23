@@ -45,6 +45,9 @@ static void start_links(unsigned node, bool notify)
     if (kvm_check_extension(kvm_state, KVM_CAP_GVM_IRQ_APIC_BASE) > 0) {
         hello.version ^= 0x20000;
     }
+    if (ms->gvm_dma) {
+        hello.version ^= 0x40000;
+    }
     if (notify) {
         hello.version ^= 0x10000;
     }

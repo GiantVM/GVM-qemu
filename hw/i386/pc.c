@@ -878,6 +878,7 @@ void pc_memory_init(PCMachineState *pcms,
             exit(EXIT_FAILURE);
         }
         if (machine->gvm_irq_links) {
+            machine->gvm_dma = kvm_check_extension(kvm_state, KVM_CAP_GVM_DMA) > 0;
             gvm_irq_start(params.dsm_index);
         }
         gvm_tsc_start(params.dsm_index, cpu->env.tsc_khz);

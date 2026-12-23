@@ -2935,6 +2935,12 @@ bool address_space_access_valid(AddressSpace *as, hwaddr addr, hwaddr len,
 void *address_space_map(AddressSpace *as, hwaddr addr,
                         hwaddr *plen, bool is_write, MemTxAttrs attrsm, bool dsm_pin, bool *is_dsm);
 
+/* One-shot DMA, unmapped before completion. If writes_prefix is true the
+ * device initializes every byte in the prefix reported at unmap.
+ */
+void *address_space_map_payload(AddressSpace *as, hwaddr addr, hwaddr *plen,
+                                bool is_write, bool writes_prefix);
+
 /* address_space_unmap: Unmaps a memory region previously mapped by address_space_map()
  *
  * Will also mark the memory as dirty if @is_write == %true.  @access_len gives
