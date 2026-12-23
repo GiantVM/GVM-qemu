@@ -54,6 +54,9 @@
 #include "sysemu/stats.h"
 #include "hw/core/cpu.h"
 #include "gvm/router.h"
+#ifdef TARGET_I386
+#include "target/i386/gvm/legacy.h"
+#endif
 #include "gvm/transport/transport.h"
 
 /* This check must be after config-host.h is included */
@@ -2704,7 +2707,9 @@ static int kvm_init(MachineState *ms)
 
 #ifdef CONFIG_GVM
     if (local_cpus > 0 && local_cpus < ms->smp.cpus) {
-        ms->gvm_irq_links = !shm_path &&
+        ms->gvm_irq_links = shm_path ?
+            (kvm_check_extension(s, KVM_CAP_GVM_TRANSPORTS) &
+             KVM_GVM_CAP_SHM_IRQ) != 0 :
             kvm_check_extension(s, KVM_CAP_GVM_IRQ_LINKS) > 0;
 #ifdef TARGET_I386
         if (!s->kernel_irqchip_allowed) {
@@ -3191,25 +3196,6 @@ int kvm_cpu_exec(CPUState *cpu)
 
         trace_kvm_run_exit(cpu->cpu_index, run->exit_reason);
         switch (run->exit_reason) {
-#if defined(TARGET_I386)
-        case KVM_EXIT_DSM_APIC_BASE:
-            apic_base_forwarding(run->x2msr_base.id, run->x2msr_base.host, run->x2msr_base.index, run->x2msr_base.data);
-            run->exit_reason = KVM_EXIT_UNKNOWN;
-            ret = 0;
-            break;
-        case KVM_EXIT_DSM_SEND_IRQ:
-            startup_forwarding(run->lapic_irq.id, run->lapic_irq.val, run->lapic_irq.val2, run->lapic_irq.dest_id);
-            memset(&run->lapic_irq, 0, sizeof(run->lapic_irq));
-            run->exit_reason = KVM_EXIT_UNKNOWN;
-            ret = 0;
-            break;
-        case KVM_EXIT_DSM_X2_ICR:
-            x2apic_forwarding(run->x2apic.id, run->x2apic.data);
-            /* Do not replay this IPI when a later EOI MSR is emulated. */
-            run->exit_reason = KVM_EXIT_UNKNOWN;
-            ret = 0;
-            break;
-#endif
         case KVM_EXIT_IO:
             /* Called outside BQL */
             kvm_handle_io(run->io.port, attrs,
@@ -4488,69 +4474,6 @@ int kvm_create_guest_memfd(uint64_t size, uint64_t flags, Error **errp)
 
     return fd;
 }
-
-int kvm_x2apic_handle(int cpu_index, uint64_t data)
-{
-    int fd;
-    struct kvm_x2apic_params x2apic = {
-        .vcpu_id = cpu_index,
-        .data = data,
-    };
-
-    fd = kvm_vm_ioctl(kvm_state, KVM_DSM_X2APIC, &x2apic);
-
-    return fd;
-}
-
-
-int kvm_dipi_forwarding(int cpu_index, uint32_t val, uint32_t val2, uint32_t dest_id)
-{
-    int fd;
-    struct kvm_dipi_params dipi = {
-        .vcpu_id = cpu_index,
-        .val = val,
-        .val2 = val2,
-        .dest_id = dest_id,
-    };
-
-    fd = kvm_vm_ioctl(kvm_state, KVM_DSM_IPI, &dipi);
-
-    return fd;
-}
-
-int kvm_apic_base_handle(int cpu_index, int host, uint32_t index, uint64_t data)
-{
-    int fd;
-    struct kvm_apic_base_params x2_base = {
-        .vcpu_id = cpu_index,
-        .host = (bool)host,
-        .index = index,
-        .data = data,
-    };
-
-    fd = kvm_vm_ioctl(kvm_state, KVM_DSM_APIC_BASE, &x2_base);
-
-    return fd;
-}
-
-int kvm_ioapic_irq_handle(int irq, int level)
-{
-    int fd;
-
-    fd = kvm_set_irq(kvm_state, irq, level);
-
-    return fd;
-}
-
-int kvm_ioapic_router_handle(struct kvm_irq_routing *routing)
-{
-    int fd;
-
-    fd = kvm_vm_ioctl(kvm_state, KVM_SET_GSI_ROUTING, routing);
-
-    return fd;
-}
-
 
 int ddev_pci_inject_msi(MSIMessage msg)
 {

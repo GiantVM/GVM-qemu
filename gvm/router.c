@@ -11,10 +11,10 @@
 #include "qapi/visitor.h"
 #include "qom/object_interfaces.h"
 #include "gvm/transport/transport.h"
-#include "gvm/device/private-io.h"
 #include "qemu/main-loop.h"
 
 QemuMutex io_forwarding_mutex;
+GvmArchReceiver gvm_arch_receive;
 
 static uint32_t router_hosts_num = 0;
 static char **router_hosts = NULL;
@@ -99,11 +99,8 @@ static int handle_incoming_message(int peer, GvmRpcHeader *hdr, void *data)
         ret = gvm_lifecycle_receive(peer, hdr, payload, cpu);
         break;
     default:
-#ifdef __x86_64__
-        ret = gvm_legacy_receive(peer, hdr, payload, cpu);
-#else
-        ret = -EINVAL;
-#endif
+        ret = gvm_arch_receive ? gvm_arch_receive(peer, hdr, payload, cpu) :
+                                 -EINVAL;
         break;
     }
     current_cpu = saved;
@@ -187,8 +184,6 @@ void start_io_router(void)
     object_property_add(OBJECT(ms), "ddev-rdma-rpc-spin-ns", "uint64",
                         router_get_rpc_spin_ns, router_set_rpc_spin_ns,
                         NULL, NULL);
-    gvm_private_io_start(gvm_node_id(ms),
-                         ms->qemu_nums, router_hosts);
 }
 
 void disconnect_io_router(void)
@@ -199,7 +194,6 @@ void disconnect_io_router(void)
         return;
     }
 
-    gvm_private_io_stop();
     gvm_rpc_cleanup();
 
     g_clear_pointer(&router_hosts, g_strfreev);

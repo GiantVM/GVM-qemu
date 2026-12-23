@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include <linux/kvm.h>
 #include "gvm/topology.h"
 #include "qemu/error-report.h"
 #include "hw/core/cpu.h"

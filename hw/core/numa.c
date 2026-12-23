@@ -649,7 +649,7 @@ void numa_complete_configuration(MachineState *ms)
 
 #ifdef CONFIG_GVM
     /* Honour nodes supplied on the command line or via preconfig QMP. */
-    if (!ms->shm_path && !ms->numa_state->num_nodes && ms->qemu_nums > 1) {
+    if (!ms->numa_state->num_nodes && ms->qemu_nums > 1) {
         gvm_auto_numa(ms);
     }
 #endif

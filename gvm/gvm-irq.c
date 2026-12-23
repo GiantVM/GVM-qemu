@@ -132,6 +132,25 @@ static void start_links(unsigned node, bool notify)
 
 void gvm_irq_start(unsigned node)
 {
+    if (gvm_transport_shm) {
+        MachineState *ms = MACHINE(qdev_get_machine());
+        g_autofree uint32_t *ids = g_new(uint32_t, ms->smp.cpus);
+        struct kvm_gvm_irq_links cfg = {
+            .nodes = ms->qemu_nums, .cpus = ms->smp.cpus,
+            .apic_ids = (uintptr_t)ids,
+        };
+        int ret;
+
+        gvm_cpu_ids(ms, ids);
+        ret = kvm_vm_ioctl(kvm_state, KVM_GVM_IRQ_LINKS, &cfg);
+        if (ret < 0) {
+            error_report("GiantVM SHM IRQ setup failed: %s", strerror(-ret));
+            exit(EXIT_FAILURE);
+        }
+        info_report("GiantVM IRQ routing in KVM, transport=shm, irqchip=%s",
+                    kvm_irqchip_is_split() ? "split" : "on");
+        return;
+    }
     start_links(node, false);
     gvm_notify_capable =
         kvm_check_extension(kvm_state, KVM_CAP_GVM_IOEVENTFD) > 0;

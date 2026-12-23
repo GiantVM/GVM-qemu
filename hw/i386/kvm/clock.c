@@ -26,6 +26,7 @@
 #include "hw/qdev-properties.h"
 #include "qapi/error.h"
 #include "gvm/router.h"
+#include "target/i386/gvm/legacy.h"
 #ifdef CONFIG_GVM
 #include "gvm/transport/transport.h"
 #endif

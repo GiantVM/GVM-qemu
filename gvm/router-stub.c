@@ -2,7 +2,6 @@
 /* Ordinary QEMU has no remote peers or DMA staging. */
 #include "qemu/osdep.h"
 #include "gvm/router.h"
-#include "gvm/device/private-io.h"
 
 QemuMutex io_forwarding_mutex;
 
@@ -12,22 +11,6 @@ void start_io_router(void)
 }
 
 void disconnect_io_router(void)
-{
-}
-
-void eoi_forwarding(int isrv)
-{
-}
-
-void ioapic_irq_forwarding(int irq, int level)
-{
-}
-
-void ioapic_router_forwarding(struct kvm_irq_routing *routing)
-{
-}
-
-void kvmclock_fetching(uint64_t *kvmclock)
 {
 }
 
@@ -46,36 +29,5 @@ void reset_forwarding(void)
 }
 
 void shutdown_forwarding(void)
-{
-}
-
-void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2,uint32_t dest_id)
-{
-}
-
-void x2apic_forwarding(int cpu_index, __u64 data)
-{
-}
-
-void gvm_private_io_complete(const VirtQueueElement *elem, unsigned accessed)
-{
-}
-
-void gvm_private_io_prepare(const VirtQueueElement *elem)
-{
-}
-
-bool gvm_private_io_map(AddressSpace *as, hwaddr addr, hwaddr *len,
-                        bool write, void **buffer)
-{
-    return false;
-}
-
-bool gvm_private_io_unmap(void *buffer, hwaddr accessed, bool write)
-{
-    return false;
-}
-
-void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data)
 {
 }

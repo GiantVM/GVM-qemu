@@ -101,8 +101,10 @@ KVM_CAP_GVM_IRQ_APIC_BASE, KVM replicates guest APIC base changes over
 the same ordered link as LAPIC routing updates. Use matching kernel
 capabilities and QEMU versions on every owner.
 
-SHM and legacy hosts retain userspace MSI delivery. INTx uses
-the primary IOAPIC. No private I/O or VFIO options are needed here.
+On x86, SHM uses kernel queues in the shared session when KVM advertises
+``KVM_GVM_CAP_SHM_IRQ``. Both owners must use the same irqchip mode and
+vCPU topology. Older kernels use the userspace MSI fallback and a split
+irqchip. INTx uses the primary IOAPIC.
 
 Aggregated virtio-scsi uses the same irqfd and MSI-X selection as other
 virtio-pci devices. Keep the native queue count and ioeventfd settings.

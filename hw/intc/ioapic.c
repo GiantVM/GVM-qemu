@@ -37,6 +37,7 @@
 #include "trace.h"
 
 #include "gvm/router.h"
+#include "target/i386/gvm/legacy.h"
 
 #define APIC_DELIVERY_MODE_SHIFT 8
 #define APIC_POLARITY_SHIFT 14

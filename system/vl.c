@@ -3857,7 +3857,7 @@ void qemu_init(int argc, char **argv)
 
     qemu_apply_legacy_machine_options(machine_opts_dict);
 #ifdef CONFIG_GVM
-    if (!shm_path && QTAILQ_EMPTY(&qemu_numa_opts.head)) {
+    if (QTAILQ_EMPTY(&qemu_numa_opts.head)) {
         gvm_default_sockets(machine_opts_dict, local_cpus);
     }
 #endif

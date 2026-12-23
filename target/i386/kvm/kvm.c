@@ -70,6 +70,7 @@
 #include "trace.h"
 
 #include "gvm/router.h"
+#include "target/i386/gvm/legacy.h"
 
 #include CONFIG_DEVICES
 
@@ -5953,6 +5954,23 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
         bql_lock();
         ret = kvm_handle_debug(cpu, &run->debug.arch);
         bql_unlock();
+        break;
+    case KVM_EXIT_DSM_APIC_BASE:
+        apic_base_forwarding(run->x2msr_base.id, run->x2msr_base.host, run->x2msr_base.index, run->x2msr_base.data);
+        run->exit_reason = KVM_EXIT_UNKNOWN;
+        ret = 0;
+        break;
+    case KVM_EXIT_DSM_SEND_IRQ:
+        startup_forwarding(run->lapic_irq.id, run->lapic_irq.val, run->lapic_irq.val2, run->lapic_irq.dest_id);
+        memset(&run->lapic_irq, 0, sizeof(run->lapic_irq));
+        run->exit_reason = KVM_EXIT_UNKNOWN;
+        ret = 0;
+        break;
+    case KVM_EXIT_DSM_X2_ICR:
+        x2apic_forwarding(run->x2apic.id, run->x2apic.data);
+        /* Do not replay this IPI when a later EOI MSR is emulated. */
+        run->exit_reason = KVM_EXIT_UNKNOWN;
+        ret = 0;
         break;
     case KVM_EXIT_HYPERV:
         ret = kvm_hv_handle_exit(cpu, &run->hyperv);

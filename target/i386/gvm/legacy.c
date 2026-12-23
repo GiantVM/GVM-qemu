@@ -3,17 +3,89 @@
 #include "qemu/error-report.h"
 #include "hw/core/cpu.h"
 #include "gvm/router.h"
+#include "target/i386/gvm/legacy.h"
 #include "hw/boards.h"
 #include "gvm/messages.h"
-#if defined(__x86_64__)
 #include "hw/intc/ioapic.h"
 #include "hw/i386/kvm/clock.h"
-#endif
 #include "sysemu/kvm.h"
 #include "qemu/main-loop.h"
 
-#ifdef __x86_64__
-int gvm_legacy_receive(int peer_id, GvmRpcHeader *hdr,
+/* Legacy split-irqchip and kvmclock wire IDs. */
+enum {
+    SIPI = 5,
+    X2APIC,
+    APIC_BASE,
+    IOAPIC_INI = 10,
+    IOAPIC,
+    KVMCLOCK,
+    INI_ROUTER,
+};
+
+static int kvm_x2apic_handle(int cpu_index, uint64_t data)
+{
+    int fd;
+    struct kvm_x2apic_params x2apic = {
+        .vcpu_id = cpu_index,
+        .data = data,
+    };
+
+    fd = kvm_vm_ioctl(kvm_state, KVM_DSM_X2APIC, &x2apic);
+
+    return fd;
+}
+
+
+static int kvm_dipi_forwarding(int cpu_index, uint32_t val, uint32_t val2, uint32_t dest_id)
+{
+    int fd;
+    struct kvm_dipi_params dipi = {
+        .vcpu_id = cpu_index,
+        .val = val,
+        .val2 = val2,
+        .dest_id = dest_id,
+    };
+
+    fd = kvm_vm_ioctl(kvm_state, KVM_DSM_IPI, &dipi);
+
+    return fd;
+}
+
+static int kvm_apic_base_handle(int cpu_index, int host, uint32_t index, uint64_t data)
+{
+    int fd;
+    struct kvm_apic_base_params x2_base = {
+        .vcpu_id = cpu_index,
+        .host = (bool)host,
+        .index = index,
+        .data = data,
+    };
+
+    fd = kvm_vm_ioctl(kvm_state, KVM_DSM_APIC_BASE, &x2_base);
+
+    return fd;
+}
+
+static int kvm_ioapic_irq_handle(int irq, int level)
+{
+    int fd;
+
+    fd = kvm_set_irq(kvm_state, irq, level);
+
+    return fd;
+}
+
+static int kvm_ioapic_router_handle(struct kvm_irq_routing *routing)
+{
+    int fd;
+
+    fd = kvm_vm_ioctl(kvm_state, KVM_SET_GSI_ROUTING, routing);
+
+    return fd;
+}
+
+
+int gvm_x86_receive(int peer_id, GvmRpcHeader *hdr,
                        uint8_t *ptr, int cpu_index)
 {
     switch (hdr->msg_type) {
@@ -379,5 +451,3 @@ void kvmclock_fetching(uint64_t *kvmclock)
     g_free(msg_data);
     qemu_mutex_unlock(&io_forwarding_mutex);
 }
-
-#endif

@@ -66,6 +66,7 @@
 #include "trace.h"
 #include "sev.h"
 #include "gvm/router.h"
+#include "target/i386/gvm/legacy.h"
 #include "exec/ramblock.h"
 #include CONFIG_DEVICES
 
@@ -839,8 +840,10 @@ void pc_memory_init(PCMachineState *pcms,
     linux_boot = (machine->kernel_filename != NULL);
 
 #ifdef CONFIG_GVM
+    gvm_arch_receive = gvm_x86_receive;
     if (machine->shm_path) {
         struct kvm_gvm_shm shared = {
+            .flags = machine->gvm_irq_links ? KVM_GVM_SHM_IRQ : 0,
             .fd = gvm_shm_session_fd(),
             .node = gvm_node_id(machine),
             .nodes = machine->qemu_nums,
@@ -850,6 +853,9 @@ void pc_memory_init(PCMachineState *pcms,
             error_report("Enable shared-memory CPU coordination: %s",
                          strerror(-ret));
             exit(EXIT_FAILURE);
+        }
+        if (machine->gvm_irq_links) {
+            gvm_irq_start(shared.node);
         }
     }
     /* Start DSM */

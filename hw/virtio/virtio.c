@@ -31,7 +31,6 @@
 #include "hw/qdev-properties.h"
 #include "hw/virtio/virtio-access.h"
 #include "sysemu/dma.h"
-#include "gvm/device/private-io.h"
 #include "sysemu/runstate.h"
 #include "virtio-qmp.h"
 
@@ -752,15 +751,10 @@ static void virtqueue_unmap_sg(VirtQueue *vq, const VirtQueueElement *elem,
     unsigned int offset;
     int i;
 
-    gvm_private_io_complete(elem, len);
     offset = 0;
     for (i = 0; i < elem->in_num; i++) {
         size_t size = MIN(len - offset, elem->in_sg[i].iov_len);
 
-        if (gvm_private_io_unmap(elem->in_sg[i].iov_base, size, true)) {
-            offset += size;
-            continue;
-        }
         dma_memory_unmap(dma_as, elem->in_sg[i].iov_base,
                          elem->in_sg[i].iov_len,
                          DMA_DIRECTION_FROM_DEVICE, size);
@@ -769,10 +763,6 @@ static void virtqueue_unmap_sg(VirtQueue *vq, const VirtQueueElement *elem,
     }
 
     for (i = 0; i < elem->out_num; i++) {
-        if (gvm_private_io_unmap(elem->out_sg[i].iov_base,
-                                 elem->out_sg[i].iov_len, false)) {
-            continue;
-        }
         dma_memory_unmap(dma_as, elem->out_sg[i].iov_base,
                          elem->out_sg[i].iov_len,
                          DMA_DIRECTION_TO_DEVICE,
@@ -1530,20 +1520,16 @@ static bool virtqueue_map_desc(VirtIODevice *vdev, unsigned int *p_num_sg,
             goto out;
         }
 
-        if (vdev->device_id != VIRTIO_ID_BLOCK ||
-            !gvm_private_io_map(vdev->dma_as, pa, &len, is_write,
-                                &iov[num_sg].iov_base)) {
-            if (vdev->device_id == VIRTIO_ID_BLOCK ||
-                vdev->device_id == VIRTIO_ID_NET ||
-                vdev->device_id == VIRTIO_ID_SCSI) {
-                iov[num_sg].iov_base = address_space_map_payload(
-                    vdev->dma_as, pa, &len, is_write,
-                    vdev->device_id == VIRTIO_ID_NET);
-            } else {
-                iov[num_sg].iov_base = dma_memory_map(
-                    vdev->dma_as, pa, &len, is_write ? DMA_DIRECTION_FROM_DEVICE :
-                    DMA_DIRECTION_TO_DEVICE, MEMTXATTRS_UNSPECIFIED);
-            }
+        if (vdev->device_id == VIRTIO_ID_BLOCK ||
+            vdev->device_id == VIRTIO_ID_NET ||
+            vdev->device_id == VIRTIO_ID_SCSI) {
+            iov[num_sg].iov_base = address_space_map_payload(
+                vdev->dma_as, pa, &len, is_write,
+                vdev->device_id == VIRTIO_ID_NET);
+        } else {
+            iov[num_sg].iov_base = dma_memory_map(
+                vdev->dma_as, pa, &len, is_write ? DMA_DIRECTION_FROM_DEVICE :
+                DMA_DIRECTION_TO_DEVICE, MEMTXATTRS_UNSPECIFIED);
         }
         if (!iov[num_sg].iov_base) {
             virtio_error(vdev, "virtio: bogus descriptor or out of resources");
@@ -1576,9 +1562,7 @@ static void virtqueue_undo_map_desc(unsigned int out_num, unsigned int in_num,
     for (i = 0; i < out_num + in_num; i++) {
         int is_write = i >= out_num;
 
-        if (!gvm_private_io_unmap(iov->iov_base, 0, is_write)) {
-            cpu_physical_memory_unmap(iov->iov_base, iov->iov_len, is_write, 0);
-        }
+        cpu_physical_memory_unmap(iov->iov_base, iov->iov_len, is_write, 0);
         iov++;
     }
 }
@@ -1762,7 +1746,6 @@ static void *virtqueue_split_pop(VirtQueue *vq, size_t sz)
         elem->in_addr[i] = addr[out_num + i];
         elem->in_sg[i] = iov[out_num + i];
     }
-    gvm_private_io_prepare(elem);
 
     if (virtio_vdev_has_feature(vdev, VIRTIO_F_IN_ORDER)) {
         idx = (vq->last_avail_idx - 1) % vq->vring.num;
@@ -1901,7 +1884,6 @@ static void *virtqueue_packed_pop(VirtQueue *vq, size_t sz)
         elem->in_addr[i] = addr[out_num + i];
         elem->in_sg[i] = iov[out_num + i];
     }
-    gvm_private_io_prepare(elem);
 
     elem->index = id;
     elem->ndescs = (desc_cache == &indirect_desc_cache) ? 1 : elem_entries;

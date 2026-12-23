@@ -159,7 +159,7 @@ bool ddev_pci_enabled(void)
 }
 
 /*
- * SHM and older KVM lack a kernel route to remote LAPICs. Only those
+ * Older KVM versions lack a kernel route to remote LAPICs. Only those
  * configurations need the QEMU MSI proxy and userspace notifiers.
  */
 bool ddev_pci_userspace_msi(void)
