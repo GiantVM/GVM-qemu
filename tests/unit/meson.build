@@ -51,7 +51,7 @@ tests = {
 
 if gvm
   tests += {'test-gvm-tsc': []}
-  tests += {'test-gvm-transport': ['../../migration/gvm-transport.c', '../../migration/gvm-shm.c']}
+  tests += {'test-gvm-transport': ['../../gvm/gvm-transport.c', '../../gvm/gvm-shm.c']}
 endif
 
 if have_system or have_tools

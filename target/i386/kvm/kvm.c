@@ -69,7 +69,7 @@
 #include "exec/memattrs.h"
 #include "trace.h"
 
-#include "interrupt-router.h"
+#include "gvm/interrupt-router.h"
 
 #include CONFIG_DEVICES
 

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
-#include "migration/gvm-transport.h"
+#include "gvm/gvm-transport.h"
 #include <arpa/inet.h>
 #include <pthread.h>
 

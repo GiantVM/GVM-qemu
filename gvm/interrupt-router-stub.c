@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Ordinary QEMU has no remote peers or DMA staging. */
 #include "qemu/osdep.h"
-#include "interrupt-router.h"
-#include "migration/gvm-private-io.h"
+#include "gvm/interrupt-router.h"
+#include "gvm/gvm-private-io.h"
 
 QemuMutex io_forwarding_mutex;
 

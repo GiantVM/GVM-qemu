@@ -26,8 +26,6 @@
 #include "sysemu/kvm.h"
 #include "kvm_arm.h"
 #include "gic_internal.h"
-#include "interrupt-router.h"
-#include "qemu/error-report.h"
 #include "vgic_common.h"
 #include "qom/object.h"
 
@@ -72,17 +70,6 @@ void kvm_arm_gic_set_irq(uint32_t num_irq, int irq, int level)
         irq %= GIC_INTERNAL;
     }
     kvm_arm_set_irq(cpu, irqtype, irq, !!level);
-#if defined(CONFIG_GVM) && defined(__aarch64__)
-    if (irqtype == KVM_ARM_IRQ_TYPE_SPI) {
-        GvmArmEvent event = {
-            .kind = KVM_GVM_ARM_SPI, .target = irq, .value = !!level,
-        };
-
-        if (gvm_arm_forward(&event) < 0) {
-            error_report("GiantVM could not forward SPI %d", irq);
-        }
-    }
-#endif
 }
 
 static void kvm_arm_gicv2_set_irq(void *opaque, int irq, int level)

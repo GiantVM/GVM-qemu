@@ -5,7 +5,7 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include "rdma-gvm.h"
-#include "gvm-transport.h"
+#include "gvm/gvm-transport.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

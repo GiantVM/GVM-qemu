@@ -29,6 +29,9 @@
  */
 
 #include "qemu/osdep.h"
+#ifdef CONFIG_GVM
+#include "gvm/gvm-transport.h"
+#endif
 #include "qemu/datadir.h"
 #include "qemu/units.h"
 #include "qemu/option.h"
@@ -2112,6 +2115,12 @@ static void machvirt_init(MachineState *machine)
         }
         /* The distributed VGIC mirrors SPIs, not ITS translation tables. */
         vms->its = false;
+        machine->gvm_irq_links =
+            kvm_check_extension(kvm_state, KVM_CAP_GVM_IRQ_LINKS) > 0;
+        if (!machine->gvm_irq_links) {
+            error_report("GiantVM ARM requires kernel IRQ routing");
+            exit(EXIT_FAILURE);
+        }
         kvm_gvm_start(machine);
         ret = kvm_vm_ioctl(kvm_state, KVM_GVM_ARM_LOCAL_CPUS, &count);
         if (ret < 0) {
@@ -2363,6 +2372,11 @@ static void machvirt_init(MachineState *machine)
     virt_flash_fdt(vms, sysmem, secure_sysmem ?: sysmem);
 
     create_gic(vms, sysmem);
+#if defined(CONFIG_GVM) && defined(TARGET_AARCH64)
+    if (machine->gvm_irq_links) {
+        gvm_irq_start(machine->local_cpu_start_index / machine->local_cpus);
+    }
+#endif
 
     virt_cpu_post_init(vms, sysmem);
 

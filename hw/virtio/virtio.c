@@ -31,7 +31,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/virtio/virtio-access.h"
 #include "sysemu/dma.h"
-#include "migration/gvm-private-io.h"
+#include "gvm/gvm-private-io.h"
 #include "sysemu/runstate.h"
 #include "virtio-qmp.h"
 

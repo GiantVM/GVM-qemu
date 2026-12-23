@@ -8,11 +8,6 @@
 #include "linux/kvm.h"
 
 extern QemuMutex io_forwarding_mutex;
-#if defined(CONFIG_GVM) && defined(__aarch64__)
-typedef struct kvm_gvm_arm_event GvmArmEvent;
-int gvm_arm_deliver(const GvmArmEvent *event);
-int gvm_arm_forward(const GvmArmEvent *event);
-#endif
 
 int parse_cluster_iplist(const char *cluster_iplist);
 char **get_cluster_iplist(uint32_t *len);

@@ -7,15 +7,10 @@
 extern bool gvm_transport_tcp;
 extern bool gvm_tsc_active;
 void gvm_irq_start(unsigned node);
-#ifdef __aarch64__
-#define gvm_notify_capable false
-#define gvm_notify_active false
-static inline void gvm_notify_start(unsigned node) {}
-#else
+int gvm_arm_counter_init(unsigned node, unsigned nodes, const int *fds);
 extern bool gvm_notify_capable;
 extern bool gvm_notify_active;
 void gvm_notify_start(unsigned node);
-#endif
 void gvm_tsc_start(unsigned node, int guest_khz);
 void gvm_transport_close(int fd);
 void gvm_transport_shutdown(int fd);

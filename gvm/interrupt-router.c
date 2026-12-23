@@ -12,12 +12,12 @@
 #include "hw/core/cpu.h"
 #include "exec/memory.h"
 #include "exec/address-spaces.h"
-#include "interrupt-router.h"
+#include "gvm/interrupt-router.h"
 #include "qom/object_interfaces.h"
 #include "hw/boards.h"
-#include "migration/rdma-gvm.h"
-#include "migration/gvm-transport.h"
-#include "migration/gvm-private-io.h"
+#include "gvm/rdma-gvm.h"
+#include "gvm/gvm-transport.h"
+#include "gvm/gvm-private-io.h"
 #include "hw/pci/distributed-device.h"
 #include "sysemu/kvm.h"
 #include "qemu/main-loop.h"
@@ -56,7 +56,6 @@ enum forward_type {
     DDEV_DIRECTORY_UPDATE,
     DDEV_DIRECTORY_ACK,
     GVM_PRIVATE_IO_READY,
-    GVM_ARM_EVENT,
 };
 
 
@@ -269,10 +268,6 @@ static void kvm_handle_remote_io(uint16_t port, MemTxAttrs attrs, void *data,
 
 /* ============ 消息处理回调 ============ */
 
-#ifdef __aarch64__
-#include "target/arm/gvm-router.inc"
-#endif
-
 static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *data)
 {
     uint8_t *ptr = data;
@@ -404,23 +399,7 @@ static int handle_incoming_message(int peer_id, rdma_msg_header_t *hdr, void *da
         break;
     }
     
-#ifdef __aarch64__
-    case GVM_ARM_EVENT: {
-        GvmArmEvent event;
-
-        if (hdr->data_len != sizeof(int32_t) + sizeof(event)) {
-            return -EINVAL;
-        }
-        memcpy(&event, ptr, sizeof(event));
-        int32_t status = gvm_arm_deliver(&event);
-        if (!(hdr->flags & 1)) {
-            return rdma_router_send_response(peer_id, GVM_ARM_EVENT,
-                                             hdr->sequence, &status,
-                                             sizeof(status));
-        }
-        return status;
-    }
-#else
+#ifdef __x86_64__
     case SIPI: {
         uint32_t val = *(uint32_t*)ptr;
         ptr += sizeof(uint32_t);
@@ -642,9 +621,6 @@ void start_io_router(void)
                         NULL, NULL);
     gvm_private_io_start(ms->local_cpu_start_index / ms->local_cpus,
                          ms->qemu_nums, router_hosts);
-#ifdef __aarch64__
-    qatomic_set(&arm_router_ready, true);
-#endif
     printf("GVM %s router started successfully\n", gvm_transport_method());
 }
 
@@ -656,9 +632,6 @@ void disconnect_io_router(void)
         return;
     }
     
-#ifdef __aarch64__
-    qatomic_set(&arm_router_ready, false);
-#endif
     gvm_private_io_stop();
     rdma_router_cleanup();
     

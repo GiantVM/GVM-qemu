@@ -20,12 +20,12 @@
 #include "hw/pci/pci_bus.h"
 #include "hw/pci/pci_host.h"
 #include "hw/pci/pcie_host.h"
-#include "pci-internal.h"
+#include "hw/pci/pci-internal.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
-#include "interrupt-router.h"
-#include "migration/rdma-gvm.h"
-#include "migration/gvm-transport.h"
+#include "gvm/interrupt-router.h"
+#include "gvm/rdma-gvm.h"
+#include "gvm/gvm-transport.h"
 #include <linux/kvm.h>
 
 #define TYPE_DDEV_REMOTE_PCI "ddev-remote-pci"

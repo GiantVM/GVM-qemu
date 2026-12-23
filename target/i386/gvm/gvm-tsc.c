@@ -6,8 +6,8 @@
 #include "qemu/error-report.h"
 #include "qemu/thread.h"
 #include "sysemu/kvm.h"
-#include "interrupt-router.h"
-#include "gvm-transport.h"
+#include "gvm/interrupt-router.h"
+#include "gvm/gvm-transport.h"
 #include <linux/kvm.h>
 #include <rdma/rdma_cma.h>
 

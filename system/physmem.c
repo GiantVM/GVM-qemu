@@ -18,7 +18,8 @@
  */
 
 #include "qemu/osdep.h"
-#include "migration/gvm-shm.h"
+#include "gvm/gvm-shm.h"
+#include "gvm/dma.h"
 #include "exec/page-vary.h"
 #include "qapi/error.h"
 
@@ -2830,31 +2831,18 @@ static MemTxResult flatview_write_continue_step(MemTxAttrs attrs,
         return result;
     } else {
         /* RAM case */
-        int ret = 0;
         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
                                                false, true);
-        MachineState *ms = MACHINE(qdev_get_machine());
 
-        if (kvm_enabled() && ms->local_cpus != ms->smp.cpus && !ms->shm_path) {
-            struct kvm_dsm_memcpy cpy = {
-                .write = true,
-                .host_virt_addr = (__u64)ram_ptr,
-                .userspace_addr = (__u64)buf,
-                .length = *l,
-            };
+        MemTxResult result = MEMTX_OK;
 
-            ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
+        if (dsm_ram_access()) {
+            result = dsm_ram_copy(ram_ptr, (void *)buf, *l, true);
         } else {
             memmove(ram_ptr, buf, *l);
         }
         invalidate_and_set_dirty(mr, mr_addr, *l);
-        if (ret) {
-            error_report("DSM RAM write failed: %s",
-                         strerror(ret < 0 ? -ret : EFAULT));
-            return MEMTX_ERROR;
-        }
-
-        return MEMTX_OK;
+        return result;
     }
 }
 
@@ -2941,30 +2929,13 @@ static MemTxResult flatview_read_continue_step(MemTxAttrs attrs, uint8_t *buf,
         return result;
     } else {
         /* RAM case */
-        int ret = 0;
         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
                                                false, false);
-        MachineState *ms = MACHINE(qdev_get_machine());
 
-        if (kvm_enabled() && ms->local_cpus != ms->smp.cpus && !ms->shm_path) {
-            struct kvm_dsm_memcpy cpy = {
-                .write = false,
-                .host_virt_addr = (__u64)ram_ptr,
-                .userspace_addr = (__u64)buf,
-                .length = *l,
-            };
-
-            ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
-        } else {
-            memcpy(buf, ram_ptr, *l);
+        if (dsm_ram_access()) {
+            return dsm_ram_copy(ram_ptr, buf, *l, false);
         }
-        if (ret) {
-            memset(buf, 0, *l);
-            error_report("DSM RAM read failed: %s",
-                         strerror(ret < 0 ? -ret : EFAULT));
-            return MEMTX_ERROR;
-        }
-
+        memcpy(buf, ram_ptr, *l);
         return MEMTX_OK;
     }
 }
@@ -3279,111 +3250,6 @@ flatview_extend_translation(FlatView *fv, hwaddr addr,
     }
 }
 
-/* Only short-lived scatter/gather buffers can use a snapshot. Ring caches,
- * shared VMM mappings and device-owned persistent mappings stay direct.
- */
-typedef struct GvmDMAMap {
-    MemoryRegion *mr;
-    ram_addr_t offset;
-    void *ram;
-    hwaddr len;
-    bool write;
-} GvmDMAMap;
-
-G_LOCK_DEFINE_STATIC(gvm_dma_maps);
-static GHashTable *gvm_dma_maps;
-static size_t gvm_dma_bytes;
-
-static int gvm_dma_copy(void *ram, void *data, hwaddr len, bool write)
-{
-    struct kvm_dsm_memcpy copy = {
-        .write = write,
-        .host_virt_addr = (uintptr_t)ram,
-        .userspace_addr = (uintptr_t)data,
-        .length = len,
-    };
-
-    return kvm_vm_ioctl(kvm_state, KVM_GVM_DMA_COPY, &copy);
-}
-
-/* Return NULL to use the legacy pin, or the direct/staged mapping. */
-static void *gvm_dma_map(MemoryRegion *mr, ram_addr_t offset, void *ram,
-                         hwaddr len, bool write)
-{
-    struct kvm_dsm_mempin pin = {
-        .write = write,
-        .host_virt_addr = (uintptr_t)ram,
-        .length = len,
-    };
-    GvmDMAMap *map;
-    void *data;
-    int ret = kvm_vm_ioctl(kvm_state, KVM_GVM_DMA_TRY_PIN, &pin);
-
-    if (!ret) {
-        return ram;
-    }
-    if (ret != -EAGAIN) {
-        return NULL;
-    }
-
-    G_LOCK(gvm_dma_maps);
-    if (len > 64 * MiB - gvm_dma_bytes) {
-        G_UNLOCK(gvm_dma_maps);
-        return NULL;
-    }
-    gvm_dma_bytes += len;
-    G_UNLOCK(gvm_dma_maps);
-
-    data = qemu_memalign(TARGET_PAGE_SIZE, len);
-    if (write) {
-        /* RX returns the initialized prefix. Never expose allocator bytes. */
-        memset(data, 0, len);
-    } else {
-        ret = gvm_dma_copy(ram, data, len, false);
-        if (ret) {
-            error_report("GiantVM DMA read failed (%d)", ret);
-            exit(EXIT_FAILURE);
-        }
-    }
-    map = g_new(GvmDMAMap, 1);
-    *map = (GvmDMAMap) { mr, offset, ram, len, write };
-    G_LOCK(gvm_dma_maps);
-    if (!gvm_dma_maps) {
-        gvm_dma_maps = g_hash_table_new(g_direct_hash, g_direct_equal);
-    }
-    g_hash_table_insert(gvm_dma_maps, data, map);
-    G_UNLOCK(gvm_dma_maps);
-    return data;
-}
-
-static void gvm_dma_unmap(void *data, hwaddr len, bool write, hwaddr used)
-{
-    GvmDMAMap *map;
-
-    G_LOCK(gvm_dma_maps);
-    map = g_hash_table_lookup(gvm_dma_maps, data);
-    assert(map && map->write == write && len <= map->len && used <= len);
-    g_hash_table_remove(gvm_dma_maps, data);
-    G_UNLOCK(gvm_dma_maps);
-
-    if (write && used) {
-        int ret = gvm_dma_copy(map->ram, data, used, true);
-
-        if (ret) {
-            /* Never publish a completion after an ambiguous write. */
-            error_report("GiantVM DMA write failed (%d)", ret);
-            exit(EXIT_FAILURE);
-        }
-        invalidate_and_set_dirty(map->mr, map->offset, used);
-    }
-    memory_region_unref(map->mr);
-    qemu_vfree(data);
-    G_LOCK(gvm_dma_maps);
-    gvm_dma_bytes -= map->len;
-    G_UNLOCK(gvm_dma_maps);
-    g_free(map);
-}
-
 static void *address_space_map_internal(AddressSpace *as, hwaddr addr, hwaddr *plen,
                                  bool is_write, MemTxAttrs attrs, bool dsm_pin,
                                  bool *is_dsm, bool transient, bool writes_prefix)
@@ -3393,7 +3259,6 @@ static void *address_space_map_internal(AddressSpace *as, hwaddr addr, hwaddr *p
     MemoryRegion *mr;
     FlatView *fv;
     void *ptr;
-    MachineState *ms = MACHINE(qdev_get_machine());
 
     trace_address_space_map(as, addr, len, is_write, *(uint32_t *) &attrs);
 
@@ -3439,34 +3304,13 @@ static void *address_space_map_internal(AddressSpace *as, hwaddr addr, hwaddr *p
     fuzz_dma_read_cb(addr, *plen, mr);
     ptr = qemu_ram_ptr_length(mr->ram_block, xlat, plen, true, is_write);
 
-    if (is_dsm && kvm_enabled() && ms->local_cpus != ms->smp.cpus && !ms->shm_path)
-        *is_dsm = true;
-
-    if (kvm_enabled() && dsm_pin && ms->local_cpus != ms->smp.cpus && !ms->shm_path) {
-        int ret;
-        struct kvm_dsm_mempin pin = {
-            .write = is_write,
-            .unpin = false,
-            .host_virt_addr = (__u64)ptr,
-            .length = *plen,
-        };
-        /*
-         * Block reads may reuse buffers and report a full length after a
-         * short read. Keep them direct to preserve untouched bytes without
-         * a remote pre-read. RX and single-byte status writes need no prefill.
-         */
-        if (ms->gvm_dma && transient &&
-            (!is_write || writes_prefix || *plen == 1)) {
-            void *mapping = gvm_dma_map(mr, xlat, ptr, *plen, is_write);
-
-            if (mapping) {
-                return mapping;
-            }
+    if (dsm_ram_access()) {
+        if (is_dsm) {
+            *is_dsm = true;
         }
-        ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMPIN, &pin);
-        if (ret < 0) {
-            error_report("KVM_DSM_MEMPIN failed %d", ret);
-            exit(EXIT_FAILURE);
+        if (dsm_pin) {
+            return gvm_dma_map(mr, xlat, ptr, *plen, is_write,
+                               transient, writes_prefix);
         }
     }
 
@@ -3510,7 +3354,11 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
 
         mr = memory_region_from_host(buffer, &addr1);
         if (!mr && ms->gvm_dma && dsm_unpin) {
-            gvm_dma_unmap(buffer, len, is_write, access_len);
+            mr = gvm_dma_unmap(buffer, len, is_write, access_len, &addr1);
+            if (is_write && access_len) {
+                invalidate_and_set_dirty(mr, addr1, access_len);
+            }
+            memory_region_unref(mr);
             return;
         }
         assert(mr != NULL);
@@ -3520,20 +3368,8 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
         if (xen_enabled()) {
             xen_invalidate_map_cache_entry(buffer);
         }
-        if (kvm_enabled() && dsm_unpin && ms->local_cpus != ms->smp.cpus && !ms->shm_path) {
-            int ret;
-            struct kvm_dsm_mempin pin = {
-                .write = is_write,
-                .unpin = true,
-                .host_virt_addr = (__u64)buffer,
-                /* Release every page pinned by address_space_map().
-                 * access_len only describes the bytes dirtied by DMA. */
-                .length = len,
-            };
-            ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMPIN, &pin);
-            if (ret < 0) {
-                fprintf(stderr, "KVM_DSM_MEMPIN failed %d\n", ret);
-            }
+        if (dsm_unpin && dsm_ram_access()) {
+            gvm_dma_unpin(buffer, len, is_write);
         }
         memory_region_unref(mr);
         return;
@@ -3562,32 +3398,6 @@ void cpu_physical_memory_unmap(void *buffer, hwaddr len,
                                bool is_write, hwaddr access_len)
 {
     return address_space_unmap(&address_space_memory, buffer, len, is_write, access_len, true);
-}
-
-/* Direct RAM pointers are not coherent across RDMA DSM replicas. */
-static bool dsm_ram_access(void)
-{
-    MachineState *ms = MACHINE(qdev_get_machine());
-    return kvm_enabled() && ms->local_cpus != ms->smp.cpus && !ms->shm_path;
-}
-
-static MemTxResult dsm_ram_copy(void *host, void *buffer, size_t length,
-                               bool write)
-{
-    struct kvm_dsm_memcpy copy = {
-        .write = write, .host_virt_addr = (uintptr_t)host,
-        .userspace_addr = (uintptr_t)buffer, .length = length,
-    };
-    int ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &copy);
-    if (ret) {
-        if (!write) {
-            memset(buffer, 0, length);
-        }
-        error_report("DSM scalar RAM copy failed: %s",
-                     strerror(ret < 0 ? -ret : EFAULT));
-        return MEMTX_ERROR;
-    }
-    return MEMTX_OK;
 }
 
 #define ARG1_DECL                AddressSpace *as

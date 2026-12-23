@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
-#include "migration/gvm-tsc-fit.h"
+#include "target/i386/gvm/gvm-tsc-fit.h"
 
 static void test_fit(void)
 {

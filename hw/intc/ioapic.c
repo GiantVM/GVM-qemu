@@ -36,7 +36,7 @@
 #include "hw/i386/x86-iommu.h"
 #include "trace.h"
 
-#include "interrupt-router.h"
+#include "gvm/interrupt-router.h"
 
 #define APIC_DELIVERY_MODE_SHIFT 8
 #define APIC_POLARITY_SHIFT 14

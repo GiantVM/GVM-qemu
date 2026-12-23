@@ -23,7 +23,7 @@
  */
 
 #include "qemu/osdep.h"
-#include "migration/gvm-transport.h"
+#include "gvm/gvm-transport.h"
 #include "hw/pci/distributed-device.h"
 #include "qemu/help-texts.h"
 #include "qemu/datadir.h"
@@ -137,7 +137,7 @@
 #include "qemu/guest-random.h"
 #include "qemu/keyval.h"
 
-#include "interrupt-router.h"
+#include "gvm/interrupt-router.h"
 
 #define MAX_VIRTIO_CONSOLES 1
 

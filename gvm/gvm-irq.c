@@ -3,9 +3,12 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "sysemu/kvm.h"
+#include "hw/boards.h"
+#ifdef TARGET_I386
 #include "hw/i386/x86.h"
-#include "interrupt-router.h"
-#include "gvm-transport.h"
+#endif
+#include "gvm/interrupt-router.h"
+#include "gvm/gvm-transport.h"
 #include <linux/kvm.h>
 
 #define IRQ_PORT 47853
@@ -41,6 +44,9 @@ static void start_links(unsigned node, bool notify)
         rdma ? 0x49525103 : 0x49525102, node, n, ms->smp.cpus,
         kvm_irqchip_is_split(),
     };
+#ifdef TARGET_AARCH64
+    hello.version ^= 0x180000;
+#endif
     /* Both kernels must agree on the ordered APIC-base message. */
     if (kvm_check_extension(kvm_state, KVM_CAP_GVM_IRQ_APIC_BASE) > 0) {
         hello.version ^= 0x20000;
@@ -60,7 +66,11 @@ static void start_links(unsigned node, bool notify)
         fds[i] = -1;
     }
     for (unsigned i = 0; i < ms->smp.cpus; i++) {
+#ifdef TARGET_I386
         ids[i] = x86_cpu_apic_id_from_index(X86_MACHINE(ms), i);
+#else
+        ids[i] = i;
+#endif
     }
     for (unsigned i = 0; i < n; i++) {
         IrqHello peer;
@@ -91,11 +101,20 @@ static void start_links(unsigned node, bool notify)
         if (gvm_tcp_send_frame(fd, ids, bytes, 5000) ||
             gvm_tcp_recv_frame(fd, other, bytes, 5000) != bytes ||
             memcmp(ids, other, bytes)) {
-            link_error(port, "owners have different APIC IDs");
+            link_error(port, "owners have different vCPU IDs");
         }
         fds[peer.node] = fd;
     }
     close(listener);
+#ifdef TARGET_AARCH64
+    if (!notify) {
+        int rc = gvm_arm_counter_init(node, n, fds);
+
+        if (rc < 0) {
+            link_error(port, strerror(-rc));
+        }
+    }
+#endif
     unsigned long cmd = rdma ? KVM_GVM_IRQ_RDMA_LINKS : KVM_GVM_IRQ_LINKS;
     int ret = kvm_vm_ioctl(kvm_state, notify ? KVM_GVM_NOTIFY_LINKS : cmd,
                            &cfg);
