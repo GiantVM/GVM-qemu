@@ -866,6 +866,12 @@ void pc_memory_init(PCMachineState *pcms,
                          gvm_transport_method(), strerror(-ret));
             exit(EXIT_FAILURE);
         }
+        if (method == KVM_DSM_TRANSPORT_RDMA &&
+            (!machine->gvm_irq_links ||
+             kvm_check_extension(kvm_state, KVM_CAP_GVM_IRQ_RDMA) <= 0)) {
+            error_report("RDMA interrupts require KVM_CAP_GVM_IRQ_RDMA");
+            exit(EXIT_FAILURE);
+        }
         ret = kvm_vm_ioctl(kvm_state, KVM_DSM_ENABLE, &params);
         if (ret < 0) {
             error_report("Enable kernel DSM failed: %s", strerror(-ret));

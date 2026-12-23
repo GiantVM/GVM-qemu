@@ -31,7 +31,11 @@ void gvm_irq_start(unsigned node)
         .nodes = n, .cpus = ms->smp.cpus,
         .fds = (uintptr_t)fds, .apic_ids = (uintptr_t)ids,
     };
-    IrqHello hello = { 0x49525102, node, n, ms->smp.cpus, kvm_irqchip_is_split() };
+    bool rdma = !gvm_transport_tcp;
+    IrqHello hello = {
+        rdma ? 0x49525103 : 0x49525102, node, n, ms->smp.cpus,
+        kvm_irqchip_is_split(),
+    };
     int listener = gvm_tcp_listen(ips[node], IRQ_PORT);
 
     if (listener < 0) {
@@ -77,7 +81,8 @@ void gvm_irq_start(unsigned node)
         fds[peer.node] = fd;
     }
     close(listener);
-    int ret = kvm_vm_ioctl(kvm_state, KVM_GVM_IRQ_LINKS, &cfg);
+    int ret = kvm_vm_ioctl(kvm_state, rdma ? KVM_GVM_IRQ_RDMA_LINKS :
+                           KVM_GVM_IRQ_LINKS, &cfg);
     if (ret < 0) {
         irq_error(strerror(-ret));
     }
@@ -86,6 +91,7 @@ void gvm_irq_start(unsigned node)
             close(fds[i]);
         }
     }
-    info_report("GiantVM IRQ routing in KVM, irqchip=%s",
+    info_report("GiantVM IRQ routing in KVM, transport=%s, irqchip=%s",
+                rdma ? "rdma" : "tcp",
                 kvm_irqchip_is_split() ? "split" : "on");
 }

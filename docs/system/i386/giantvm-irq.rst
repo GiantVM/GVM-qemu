@@ -1,17 +1,35 @@
 GiantVM interrupt routing on x86
 ================================
 
-Use matching builds on every owner. With network DSM, KVM advertises
-``KVM_CAP_GVM_IRQ_LINKS``. QEMU supplies the APIC IDs in CPU index order
-and one connected TCP stream per pair of owners. Allow TCP port 47853
-between the addresses listed in ``-local-cpu iplist``, including when DSM
-uses RDMA. Use an isolated, trusted network. The peer check compares the
-source address and configuration and does not authenticate the peer.
+Use matching builds on every owner. QEMU checks the CPU count, irqchip
+mode, APIC IDs and transport with each peer. Allow TCP port 47853 between
+the addresses in ``-local-cpu iplist`` for this handshake. Use an isolated,
+trusted network. The peer checks do not authenticate the peer.
+
+* With ``-gvm-transport rdma``, KVM requires ``KVM_CAP_GVM_IRQ_RDMA``.
+  The lower-numbered owner listens on a dynamically assigned RDMA CM port
+  on its cluster address and sends the connection parameters over the
+  bootstrap socket. Each pair of owners creates a dedicated reliable
+  connected (RC) queue pair, separate from DSM page traffic. KVM sends
+  interrupt records using RDMA SEND/RECV. The TCP handshake connection
+  closes after setup. Failure to establish the link stops startup.
+  The separate clock service on TCP 47852 is unchanged.
+* With ``-gvm-transport tcp``, KVM retains the connected stream and uses
+  it for interrupt records. This path requires ``KVM_CAP_GVM_IRQ_LINKS``
+  for in-kernel forwarding.
+
+Check the QEMU startup log for ``GiantVM IRQ routing in KVM`` and
+``transport=rdma``. The kernel reports the RDMA device, port and QP number
+at setup. During execution, match that number to the local QP in
+``rdma resource show qp`` and the remote QP on the other owner. At teardown
+the kernel logs per-peer counts of transmitted and received control
+records, including interrupt delivery, EOI and routing state updates.
+These counts measure link traffic, not the number of guest interrupts.
 
 KVM selects the target LAPIC using the normal APIC routing logic. Interrupts
 for a parked vCPU are queued to its owner. Kernel workers send and receive
 the messages independently of DSM faults. Remote delivery uses one record
-per target, including for a PV IPI bitmap. A broken stream or a full transmit
+per target, including for a PV IPI bitmap. A broken link or a full transmit
 queue stops the VM. Reconnection, CPU hotplug and migration of these links
 are unsupported.
 
