@@ -36,7 +36,7 @@ ERST
 
 DEF("local-cpu", HAS_ARG, QEMU_OPTION_local_cpu,
     "-local-cpu [cpus=]n[,start=start][,iplist=\"ip1[ ip2]...\"]\n"
-    "                set the number of local CPUs to 'n' [default=1]\n"
+    "                set local group size; TCP and RDMA default to one NUMA node per group\n"
     "                start= the start index of local CPUs\n"
     "                iplist= ip of each node hosting the distributed VM\n"
     "                method= is an alias for -gvm-transport\n",
@@ -48,6 +48,14 @@ SRST
     are local, while others are remote. @var{iplist} is the IP of each node of the
     distributed VM. Currently, the local CPU number on each node must be the same,
     otherwise the guest would not start.
+
+    With TCP or RDMA, multiple groups and no explicit NUMA nodes, each group becomes
+    one guest NUMA node in CPU index order. Guest RAM is split evenly with
+    alignment remainder on the last node. This does not bind host memory
+    or change DSM page ownership. A bare ``-smp N`` also defaults to one
+    socket per group. Explicit ``-numa`` nodes override automatic placement,
+    and explicit CPU topology is preserved. Same-host SHM keeps the normal
+    machine defaults.
 ERST
 
 

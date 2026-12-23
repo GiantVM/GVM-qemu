@@ -2815,6 +2815,26 @@ static void gvm_select_transport(const char *method)
     gvm_method = method;
 }
 
+/* Only infer sockets for a bare -smp N. Explicit topology takes priority. */
+static void gvm_default_sockets(QDict *opts)
+{
+    QDict *smp = qobject_to(QDict, qdict_get(opts, "smp"));
+    const char *count;
+    unsigned cpus;
+
+    if (shm_path || local_cpus <= 0 || !smp || qdict_size(smp) != 1 ||
+        !QTAILQ_EMPTY(&qemu_numa_opts.head)) {
+        return;
+    }
+    count = qdict_get_try_str(smp, "cpus");
+    if (count && !qemu_strtoui(count, NULL, 0, &cpus) &&
+        cpus > local_cpus && !(cpus % local_cpus)) {
+        g_autofree char *sockets = g_strdup_printf("%u", cpus / local_cpus);
+
+        qdict_put_str(smp, "sockets", sockets);
+    }
+}
+
 static void qemu_init_distributed(MachineState *ms)
 {
     uint32_t hosts;
@@ -3881,6 +3901,9 @@ void qemu_init(int argc, char **argv)
     qemu_create_early_backends();
 
     qemu_apply_legacy_machine_options(machine_opts_dict);
+#ifdef CONFIG_GVM
+    gvm_default_sockets(machine_opts_dict);
+#endif
     qemu_apply_machine_options(machine_opts_dict);
     qobject_unref(machine_opts_dict);
     phase_advance(PHASE_MACHINE_CREATED);

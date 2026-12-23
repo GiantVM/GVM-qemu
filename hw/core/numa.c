@@ -640,11 +640,56 @@ static void numa_init_memdev_container(MachineState *ms, MemoryRegion *ram)
     }
 }
 
+#ifdef CONFIG_GVM
+/* Describe the existing RAM in SRAT without changing its backing or DSM home. */
+static void gvm_auto_numa(MachineState *ms)
+{
+    unsigned groups = ms->qemu_nums;
+    uint64_t size, remaining = ms->ram_size;
+
+    if (groups > MAX_NODES) {
+        error_report("Too many GiantVM CPU groups for NUMA (maximum %d)",
+                     MAX_NODES);
+        exit(EXIT_FAILURE);
+    }
+    size = QEMU_ALIGN_DOWN(remaining / groups,
+                           1ULL << MACHINE_GET_CLASS(ms)->numa_mem_align_shift);
+    if (!size) {
+        warn_report("Too little RAM for automatic GiantVM NUMA placement");
+        return;
+    }
+
+    for (unsigned i = 0; i < groups; i++) {
+        NumaNodeOptions node = { };
+        unsigned first = i * ms->local_cpus;
+        unsigned end = i + 1 == groups ? ms->smp.max_cpus :
+                                        first + ms->local_cpus;
+
+        /* Spare hotplug slots follow the last populated group. */
+        while (end > first) {
+            end--;
+            QAPI_LIST_PREPEND(node.cpus, end);
+        }
+        parse_numa_node(ms, &node, &error_fatal);
+        qapi_free_uint16List(node.cpus);
+        ms->numa_state->nodes[i].node_mem = i + 1 == groups ? remaining : size;
+        remaining -= size;
+    }
+}
+#endif
+
 void numa_complete_configuration(MachineState *ms)
 {
     int i;
     MachineClass *mc = MACHINE_GET_CLASS(ms);
     NodeInfo *numa_info = ms->numa_state->nodes;
+
+#ifdef CONFIG_GVM
+    /* Honour nodes supplied on the command line or via preconfig QMP. */
+    if (!ms->shm_path && !ms->numa_state->num_nodes && ms->qemu_nums > 1) {
+        gvm_auto_numa(ms);
+    }
+#endif
 
     /*
      * If memory hotplug is enabled (slot > 0) or memory devices are enabled
