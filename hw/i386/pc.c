@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "migration/gvm-transport.h"
 #include "qemu/units.h"
 #include "hw/i386/pc.h"
 #include "hw/char/serial.h"
@@ -837,12 +838,34 @@ void pc_memory_init(PCMachineState *pcms,
 
     linux_boot = (machine->kernel_filename != NULL);
 
+    if (machine->shm_path) {
+        struct kvm_gvm_shm shared = {
+            .fd = gvm_shm_session_fd(),
+            .node = machine->local_cpu_start_index / machine->local_cpus,
+            .nodes = machine->qemu_nums,
+        };
+        int ret = kvm_vm_ioctl(kvm_state, KVM_GVM_SHM_ENABLE, &shared);
+        if (ret < 0) {
+            error_report("Enable shared-memory CPU/time coordination: %s",
+                         strerror(-ret));
+            exit(EXIT_FAILURE);
+        }
+    }
     /* Start DSM */
     if (machine->local_cpus != machine->smp.cpus && !machine->shm_path) {
         if (kvm_enabled() && kvm_check_extension(kvm_state, KVM_CAP_X86_DSM)) {
             params.dsm_index = machine->local_cpu_start_index / machine->local_cpus;
             params.cluster_iplist = (void *) get_cluster_iplist(&params.cluster_iplist_len);
-            int ret = kvm_vm_ioctl(kvm_state, KVM_DSM_ENABLE, &params);
+            uint32_t method = gvm_transport_tcp ? KVM_DSM_TRANSPORT_TCP :
+                                                KVM_DSM_TRANSPORT_RDMA;
+            int ret = kvm_vm_ioctl(kvm_state, KVM_DSM_SET_TRANSPORT, &method);
+            if (ret < 0) {
+                error_report("Select KVM DSM method=%s failed: %s; load KVM "
+                             "with runtime transport support",
+                             gvm_transport_method(), strerror(-ret));
+                exit(EXIT_FAILURE);
+            }
+            ret = kvm_vm_ioctl(kvm_state, KVM_DSM_ENABLE, &params);
             if (ret < 0) {
                 error_report("Enable kernel DSM failed: %s", strerror(-ret));
                 exit(EXIT_FAILURE);

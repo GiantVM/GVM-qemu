@@ -5278,6 +5278,19 @@ void kvm_arch_pre_run(CPUState *cpu, struct kvm_run *run)
     CPUX86State *env = &x86_cpu->env;
     int ret;
 
+    /*
+     * With a split irqchip, LAPIC and CR8 are owned by KVM.  With no
+     * pending userspace interrupt there is no PIC state to inspect under
+     * BQL, and KVM ignores the input run->cr8 for an in-kernel LAPIC.
+     * An interrupt arriving after this check kicks the vCPU, so it will
+     * return here and take the existing locked delivery path.
+     */
+    if (kvm_irqchip_is_split() &&
+        !qatomic_read(&cpu->interrupt_request)) {
+        run->request_interrupt_window = 0;
+        return;
+    }
+
     /* Inject NMI */
     if (cpu->interrupt_request & (CPU_INTERRUPT_NMI | CPU_INTERRUPT_SMI)) {
         if (cpu->interrupt_request & CPU_INTERRUPT_NMI) {

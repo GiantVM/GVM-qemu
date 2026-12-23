@@ -14,6 +14,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/pci/distributed-device.h"
+#include "hw/timer/gvm-hpet.h"
 #include <sys/ioctl.h>
 #include <poll.h>
 
@@ -97,6 +99,8 @@ static bool kvm_immediate_exit;
 static uint64_t kvm_supported_memory_attributes;
 static bool kvm_guest_memfd_supported;
 static hwaddr kvm_max_slot_size = ~0;
+
+static int qemu_forward_count = 0;
 
 static const KVMCapabilityInfo kvm_required_capabilites[] = {
     KVM_CAP_INFO(USER_MEMORY),
@@ -2074,6 +2078,10 @@ int kvm_irqchip_get_virq(KVMState *s)
 
 int kvm_irqchip_send_msi(KVMState *s, MSIMessage msg)
 {
+    int status;
+    if (ddev_pci_forward_msi(msg, &status)) {
+        return status;
+    }
     struct kvm_msi msi;
 
     msi.address_lo = (uint32_t)msg.address;
@@ -2263,6 +2271,12 @@ int kvm_irqchip_update_msi_route(KVMState *s, int virq, MSIMessage msg)
 int kvm_irqchip_add_irqfd_notifier_gsi(KVMState *s, EventNotifier *n,
                                        EventNotifier *rn, int virq)
 {
+    /* First RDMA backend routes MSI in QEMU; a local irqfd would inject
+     * into remote vCPU replicas. Device backends must use their fallback.
+     */
+    if (ddev_pci_enabled()) {
+        return -ENOSYS;
+    }
     return kvm_irqchip_assign_irqfd(s, n, rn, virq, true);
 }
 
@@ -2736,6 +2750,10 @@ static void kvm_handle_io(uint16_t port, MemTxAttrs attrs, void *data, int direc
     int i;
     uint8_t *ptr = data;
 
+    if (ddev_pci_handle_pio(port, attrs, data, direction, size, count)) {
+        return;
+    }
+
     MachineState *ms = MACHINE(qdev_get_machine());
     if (ms->local_cpus != ms->smp.cpus) {
         // AP PIO redirect
@@ -3142,16 +3160,30 @@ int kvm_cpu_exec(CPUState *cpu)
         case KVM_EXIT_DSM_APIC_BASE:
             // printf("KVM_EXIT_DSM_APIC_BASE\n");
             apic_base_forwarding(run->x2msr_base.id, run->x2msr_base.host, run->x2msr_base.index, run->x2msr_base.data);
+            run->exit_reason = KVM_EXIT_UNKNOWN;
             ret = 0;
             break;
         case KVM_EXIT_DSM_SEND_IRQ:
+            qemu_forward_count++;
             // printf("KVM_EXIT_DSM_SEND_IRQ\n");
-            startup_forwarding(run->lapic_irq.id, run->lapic_irq.val, run->lapic_irq.val2);
+            printf("[QEMU-FWD-%d] Received: vcpu=%d, reg=0x%x, val=0x%x, dest=%u, exit_reason=%d\n",
+                qemu_forward_count,
+                run->lapic_irq.id,
+                run->lapic_irq.val,
+                run->lapic_irq.val2,
+                run->lapic_irq.dest_id,
+                run->exit_reason);
+            startup_forwarding(run->lapic_irq.id, run->lapic_irq.val, run->lapic_irq.val2, run->lapic_irq.dest_id);
+            memset(&run->lapic_irq, 0, sizeof(run->lapic_irq));
+            printf("[QEMU-FWD-%d] Clearing exit_reason\n", qemu_forward_count);
+            run->exit_reason = 0;
             ret = 0;
             break;
         case KVM_EXIT_DSM_X2_ICR:
             // printf("KVM_EXIT_DSM_X2_ICR id %d data %llx\n", run->x2apic.id, run->x2apic.data);
             x2apic_forwarding(run->x2apic.id, run->x2apic.data);
+            /* Do not replay this IPI when a later EOI MSR is emulated. */
+            run->exit_reason = KVM_EXIT_UNKNOWN;
             ret = 0;
             break;
         case KVM_EXIT_IO:
@@ -3165,6 +3197,38 @@ int kvm_cpu_exec(CPUState *cpu)
             ret = 0;
             break;
         case KVM_EXIT_MMIO:
+            /*
+             * Published HPET/time reads already use a sequence-checked,
+             * host-private snapshot. Master vCPUs can use the same reader
+             * as the dedicated time channels without entering the device
+             * model or taking BQL. Keep control registers, writes, disabled
+             * publications and all slave reads on their existing paths.
+             */
+            if (!run->mmio.is_write &&
+                (run->mmio.len == 4 || run->mmio.len == 8)) {
+                uint64_t value;
+                bool handled = false;
+
+                if (run->mmio.phys_addr == 0xfed000f0) {
+                    handled = gvm_hpet_snapshot_local(&value);
+                } else if (run->mmio.len == 8 &&
+                           gvm_hpet_snapshot_addr(run->mmio.phys_addr) &&
+                           gvm_hpet_time_addr(run->mmio.phys_addr)) {
+                    handled = gvm_hpet_time_read(
+                        run->mmio.phys_addr - 0xfed00000, &value);
+                }
+                if (handled) {
+                    stn_le_p(run->mmio.data, run->mmio.len, value);
+                    ret = 0;
+                    break;
+                }
+            }
+            if (ddev_pci_handle_mmio(run->mmio.phys_addr, attrs,
+                                     run->mmio.data, run->mmio.len,
+                                     run->mmio.is_write)) {
+                ret = 0;
+                break;
+            }
             // printf("KVM_EXIT_MMIO\n");
         //TODO: IO_APIC
             if (ms->local_cpus != ms->smp.cpus && ms->local_cpu_start_index != 0) {
@@ -4458,13 +4522,14 @@ int kvm_x2apic_handle(int cpu_index, uint64_t data)
 }
 
 
-int kvm_dipi_forwarding(int cpu_index, uint32_t val, uint32_t val2)
+int kvm_dipi_forwarding(int cpu_index, uint32_t val, uint32_t val2, uint32_t dest_id)
 {
     int fd;
     struct kvm_dipi_params dipi = {
         .vcpu_id = cpu_index,
         .val = val,
         .val2 = val2,
+        .dest_id = dest_id,
     };
 
     fd = kvm_vm_ioctl(kvm_state, KVM_DSM_IPI, &dipi);
@@ -4505,3 +4570,18 @@ int kvm_ioapic_router_handle(struct kvm_irq_routing *routing)
     return fd;
 }
 
+
+int ddev_pci_inject_msi(MSIMessage msg)
+{
+    return kvm_irqchip_send_msi(kvm_state, msg);
+}
+
+int kvm_gvm_pvtime_publish(const struct kvm_gvm_pvtime *p)
+{
+    return kvm_vm_ioctl(kvm_state, KVM_GVM_PVTIME_UPDATE, p);
+}
+
+int kvm_gvm_time_data_publish(const struct kvm_gvm_time_data *p)
+{
+    return kvm_vm_ioctl(kvm_state, KVM_GVM_TIME_DATA_UPDATE, p);
+}

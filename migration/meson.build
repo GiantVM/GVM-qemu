@@ -27,6 +27,8 @@ system_ss.add(files(
   'postcopy-ram.c',
   'savevm.c',
   'socket.c',
+  'gvm-transport.c',
+  'gvm-shm.c',
   'tls.c',
   'threadinfo.c',
 ), gnutls, zlib)
@@ -38,6 +40,8 @@ else
 endif
 
 system_ss.add(when: rdma, if_true: files('rdma.c'))
+system_ss.add(when: rdma, if_true: files('rdma-gvm.c'))
+specific_ss.add(when: rdma, if_true: files('gvm-private-io.c'))
 system_ss.add(when: zstd, if_true: files('multifd-zstd.c'))
 system_ss.add(when: qpl, if_true: files('multifd-qpl.c'))
 system_ss.add(when: uadk, if_true: files('multifd-uadk.c'))

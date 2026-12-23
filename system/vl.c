@@ -23,6 +23,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "migration/gvm-transport.h"
+#include "hw/pci/distributed-device.h"
 #include "qemu/help-texts.h"
 #include "qemu/datadir.h"
 #include "qemu/units.h"
@@ -244,6 +246,9 @@ static QemuOptsList qemu_local_cpu_opts = {
             .type = QEMU_OPT_NUMBER,
         }, {
             .name = "iplist",
+            .type = QEMU_OPT_STRING,
+        }, {
+            .name = "method",
             .type = QEMU_OPT_STRING,
         },
         { /*end of list */ }
@@ -2751,6 +2756,11 @@ void qmp_x_exit_preconfig(Error **errp)
 
     qemu_init_board();
     qemu_create_cli_devices();
+    ddev_pci_prepare();
+    if (ddev_pci_enabled()) {
+        start_io_router();
+        ddev_pci_bootstrap();
+    }
     if (!qemu_machine_creation_done(errp)) {
         return;
     }
@@ -2763,7 +2773,9 @@ void qmp_x_exit_preconfig(Error **errp)
         replay_vmstate_init();
     }
 
-    start_io_router();
+    if (!ddev_pci_enabled()) {
+        start_io_router();
+    }
 
     if (incoming) {
         Error *local_err = NULL;
@@ -2798,7 +2810,26 @@ static void qemu_init_distributed(MachineState *ms)
     }
     ms->local_cpu_start_index = local_cpu_start_index;
     ms->cluster_iplist = cluster_iplist;
+    if (local_cpus <= 0) {
+        error_report("local-cpu cpus must be positive");
+        exit(1);
+    }
     ms->qemu_nums = (ms->smp.cpus + ms->local_cpus - 1) / local_cpus;
+    if (gvm_transport_shm && !shm_path) {
+        error_report("method=shm requires -shm-path"); exit(1);
+    }
+    if (shm_path) {
+        if (ms->local_cpus <= 0 || ms->smp.cpus != 2 * ms->local_cpus ||
+            (ms->local_cpu_start_index != 0 &&
+             ms->local_cpu_start_index != ms->local_cpus)) {
+            error_report("-shm-path requires two equal, non-overlapping CPU groups");
+            exit(1);
+        }
+        gvm_shm_init(shm_path, ms->local_cpu_start_index / ms->local_cpus,
+                     ms->qemu_nums, ms->ram_size, ms->smp.cpus, ms->local_cpus);
+        gvm_transport_tcp = true; /* Reuse framing, never create TCP sockets. */
+    }
+
 
      if (local_cpus > ms->smp.cpus) {
         error_report("Number of local SMP CPUs requested (%d) exceeds "
@@ -3678,6 +3709,15 @@ void qemu_init(int argc, char **argv)
                 if (!opts) {
                     exit(1);
                 }
+                {
+                    const char *method = qemu_opt_get(opts, "method");
+                    if (method && strcmp(method, "tcp") && strcmp(method, "rdma") && strcmp(method, "shm")) {
+                        error_report("local-cpu method must be tcp, rdma or shm");
+                        exit(1);
+                    }
+                    gvm_transport_shm = method && !strcmp(method, "shm");
+                    gvm_transport_tcp = method && (!strcmp(method, "tcp") || gvm_transport_shm);
+                }
                 local_cpus = qemu_opt_get_number(opts, "cpus", 1);
                 local_cpu_start_index = qemu_opt_get_number(opts, "start", 0);
                 cluster_iplist = qemu_opt_get(opts, "iplist");
@@ -3831,6 +3871,8 @@ void qemu_init(int argc, char **argv)
      * check against compatibilities on the backend memories (e.g. postcopy
      * over memory-backend-file objects).
      */
+    /* Shared RAM must be ready before memory-backend objects allocate. */
+    qemu_init_distributed(current_machine);
     qemu_create_late_backends();
     phase_advance(PHASE_LATE_BACKENDS_CREATED);
 
@@ -3856,8 +3898,6 @@ void qemu_init(int argc, char **argv)
         dump_vmstate_json_to_file(vmstate_dump_file);
         exit(0);
     }
-
-    qemu_init_distributed(current_machine);
 
     if (!preconfig_requested) {
         qmp_x_exit_preconfig(&error_fatal);

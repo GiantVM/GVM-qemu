@@ -38,6 +38,7 @@ tests = {
   'test-qht': [],
   'test-qtree': [],
   'test-bitops': [],
+  'test-gvm-time': [],
   'test-bitcnt': [],
   'test-qgraph': ['../qtest/libqos/qgraph.c'],
   'check-qom-interface': [qom],
@@ -48,6 +49,10 @@ tests = {
   'test-qapi-util': [],
   'test-interval-tree': [],
 }
+
+if host_os == 'linux'
+  tests += {'test-gvm-transport': ['../../migration/gvm-transport.c', '../../migration/gvm-shm.c']}
+endif
 
 if have_system or have_tools
   tests += {

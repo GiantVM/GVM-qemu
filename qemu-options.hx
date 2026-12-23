@@ -23,7 +23,8 @@ DEF("local-cpu", HAS_ARG, QEMU_OPTION_local_cpu,
     "-local-cpu [cpus=]n[,start=start][,iplist=\"ip1[ ip2]...\"]\n"
     "                set the number of local CPUs to 'n' [default=1]\n"
     "                start= the start index of local CPUs\n"
-    "                iplist= ip of each node hosting the distributed VM\n",
+    "                iplist= ip of each node hosting the distributed VM\n"
+    "                method=tcp|rdma|shm (default rdma); shm requires -shm-path\n",
         QEMU_ARCH_ALL)
 SRST
 ``-local-cpu [cpus=]n[,start=start][,iplist=\"ip1[ ip2]...\"]``
@@ -36,12 +37,13 @@ ERST
 
 
 DEF("shm-path", HAS_ARG, QEMU_OPTION_shm_path,
-    "-shm-path FILE  allocate memory from shm for guest RAM\n", QEMU_ARCH_ALL)
+    "-shm-path /NAME share guest RAM and all node messages on one host\n", QEMU_ARCH_ALL)
 SRST
 ``-shm-path path``
-    Allocate guest RAM from share memory in @var{path}. This option is for running
-    multiple QEMU instances on a single machine. To use distributed shared memory,
-    just don't specify this option.
+    Use a POSIX shared-memory session name such as /gvm-demo for two QEMU
+    instances on the same host. Guest RAM and inter-instance message queues use
+    shared memory; DSM and TCP/RDMA transport are disabled. Both instances must
+    use the same name, RAM layout and equal local CPU counts.
 ERST
 
 DEF("help", 0, QEMU_OPTION_h,
