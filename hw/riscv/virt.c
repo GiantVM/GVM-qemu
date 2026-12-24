@@ -19,6 +19,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "gvm/topology.h"
+#include "gvm/transport/transport.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/guest-random.h"
@@ -1418,6 +1420,11 @@ static void virt_machine_done(Notifier *notifier, void *data)
         riscv_setup_direct_kernel(kernel_entry, fdt_load_addr);
     }
 
+#ifdef CONFIG_GVM
+    if (machine->gvm_irq_links) {
+        gvm_irq_start(gvm_node_id(machine));
+    }
+#endif
     virt_build_smbios(s);
 
     if (virt_is_acpi_enabled(s)) {
@@ -1434,6 +1441,17 @@ static void virt_machine_init(MachineState *machine)
     DeviceState *mmio_irqchip, *virtio_irqchip, *pcie_irqchip;
     int i, base_hartid, hart_count;
     int socket_count = riscv_socket_count(machine);
+
+#ifdef CONFIG_GVM
+    if (machine->local_cpus != machine->smp.cpus) {
+        if (!machine->gvm_irq_links ||
+            s->aia_type != VIRT_AIA_TYPE_NONE) {
+            error_report("RISC-V GiantVM requires KVM IRQ links and aia=none");
+            exit(EXIT_FAILURE);
+        }
+        kvm_gvm_start(machine);
+    }
+#endif
 
     /* Check socket count limit */
     if (VIRT_SOCKETS_MAX < socket_count) {

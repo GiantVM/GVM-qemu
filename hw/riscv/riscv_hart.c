@@ -19,6 +19,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/boards.h"
+#include "gvm/topology.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "sysemu/reset.h"
@@ -48,6 +50,10 @@ static bool riscv_hart_realize(RISCVHartArrayState *s, int idx,
     object_initialize_child(OBJECT(s), "harts[*]", &s->harts[idx], cpu_type);
     qdev_prop_set_uint64(DEVICE(&s->harts[idx]), "resetvec", s->resetvec);
     s->harts[idx].env.mhartid = s->hartid_base + idx;
+#ifdef CONFIG_GVM
+    gvm_cpu_place(MACHINE(qdev_get_machine()), CPU(&s->harts[idx]),
+                  s->hartid_base + idx);
+#endif
     qemu_register_reset(riscv_harts_cpu_reset, &s->harts[idx]);
     return qdev_realize(DEVICE(&s->harts[idx]), NULL, errp);
 }

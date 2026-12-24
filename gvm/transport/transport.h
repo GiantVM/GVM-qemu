@@ -8,6 +8,7 @@ extern bool gvm_transport_tcp;
 extern bool gvm_tsc_active;
 void gvm_irq_start(unsigned node);
 int gvm_arm_counter_init(unsigned node);
+int gvm_riscv_counter_init(unsigned node);
 extern bool gvm_notify_capable;
 extern bool gvm_notify_active;
 void gvm_notify_start(unsigned node);

@@ -1942,8 +1942,9 @@ endif
 gvm = get_option('gvm').require(
   host_os == 'linux' and 'CONFIG_KVM' in accelerators and
   (('x86_64-softmmu' in target_dirs and 'x86_64-softmmu' in kvm_targets) or
-   ('aarch64-softmmu' in target_dirs and 'aarch64-softmmu' in kvm_targets)),
-  error_message: 'GiantVM requires Linux x86_64 or aarch64 system emulation with KVM'
+   ('aarch64-softmmu' in target_dirs and 'aarch64-softmmu' in kvm_targets) or
+   ('riscv64-softmmu' in target_dirs and 'riscv64-softmmu' in kvm_targets)),
+  error_message: 'GiantVM requires Linux x86_64, aarch64 or riscv64 system emulation with KVM'
 ).require(rdma.found(),
   error_message: 'GiantVM requires the RDMA libraries (librdmacm and libibverbs)'
 ).allowed()

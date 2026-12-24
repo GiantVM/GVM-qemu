@@ -10,6 +10,7 @@
 #include "exec/address-spaces.h"
 #include "hw/pci/distributed-device.h"
 #include "sysemu/kvm.h"
+#include "sysemu/arch_init.h"
 #include "qemu/main-loop.h"
 
 static void kvm_handle_remote_io(uint16_t port, MemTxAttrs attrs, void *data,
@@ -96,7 +97,7 @@ int gvm_io_receive(int peer_id, GvmRpcHeader *hdr,
                              mmio_data, len, is_write);
         }
 
-        if (!is_write && hdr->flags == 0) {
+        if (hdr->flags == 0) {
             gvm_rpc_send_response(peer_id, MMIO, hdr->sequence,
                                       mmio_data, len);
         }
@@ -203,10 +204,17 @@ void mmio_forwarding(hwaddr addr, MemTxAttrs attrs, uint8_t *data,
     ptr += sizeof(is_write);
     memcpy(ptr, data, len);
 
-    if (!is_write) {
+    /* A RISC-V hart can release a device lock to the owner immediately
+     * after a store. Complete it before a local MMIO access can overtake it. */
+    if (!is_write || arch_type == QEMU_ARCH_RISCV) {
         size_t resp_len = 0;
-        gvm_rpc_call(0, MMIO, msg_data, data_size, data,
-                             len, &resp_len, 30000);
+        int ret = gvm_rpc_call(0, MMIO, msg_data, data_size, data,
+                               len, &resp_len, 30000);
+
+        if (ret == 0 && resp_len != len) {
+            error_report("GiantVM: invalid MMIO response length");
+            exit(EXIT_FAILURE);
+        }
     } else {
         gvm_rpc_send_request(0, MMIO, msg_data, data_size);
     }

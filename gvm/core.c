@@ -16,7 +16,7 @@ bool kvm_gvm_supported(bool shm, bool tcp)
     if (caps) {
         return (caps & required) != 0;
     }
-#ifdef TARGET_AARCH64
+#if defined(TARGET_AARCH64) || defined(TARGET_RISCV)
     return false;
 #else
     /* Older LTS modules report only DSM. The per-VM ioctl still has to

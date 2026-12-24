@@ -5,7 +5,11 @@ if gvm
                       'control/lifecycle.c'), rdma)
   specific_ss.add(files('core.c', 'cpu.c', 'device/dma.c', 'gvm-irq.c'), rdma)
   specific_ss.add(when: ['TARGET_AARCH64', 'CONFIG_KVM'],
-                  if_true: files('clock/sync.c', '../target/arm/gvm/timer.c'))
+                  if_true: files('clock/sync.c', 'clock/counter.c',
+                                 '../target/arm/gvm/timer.c'))
+  specific_ss.add(when: ['TARGET_RISCV64', 'CONFIG_KVM'],
+                  if_true: files('clock/sync.c', 'clock/counter.c',
+                                 '../target/riscv/gvm/timer.c'))
   specific_ss.add(when: 'CONFIG_I386', if_true: files('clock/sync.c', '../target/i386/gvm/gvm-tsc.c',
                                                         '../target/i386/gvm/legacy.c'))
 else

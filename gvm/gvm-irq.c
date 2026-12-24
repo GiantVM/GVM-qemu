@@ -44,6 +44,8 @@ static void start_links(unsigned node, bool notify)
     };
 #ifdef TARGET_AARCH64
     hello.version ^= 0x780000;
+#elif defined(TARGET_RISCV)
+    hello.version ^= 0x720000;
 #endif
     /* Both kernels must agree on the ordered APIC-base message. */
     if (kvm_check_extension(kvm_state, KVM_CAP_GVM_IRQ_APIC_BASE) > 0) {
@@ -98,9 +100,13 @@ static void start_links(unsigned node, bool notify)
         fds[peer.node] = fd;
     }
     close(listener);
-#ifdef TARGET_AARCH64
+#if defined(TARGET_AARCH64) || defined(TARGET_RISCV)
     if (!notify) {
+#ifdef TARGET_RISCV
+        int rc = gvm_riscv_counter_init(node);
+#else
         int rc = gvm_arm_counter_init(node);
+#endif
 
         if (rc < 0) {
             link_error(port, strerror(-rc));
@@ -126,6 +132,7 @@ static void start_links(unsigned node, bool notify)
     }
     info_report("GiantVM IRQ routing in KVM, transport=%s, irqchip=%s",
                 rdma ? "rdma" : "tcp",
+                !kvm_irqchip_in_kernel() ? "userspace" :
                 kvm_irqchip_is_split() ? "split" : "on");
 }
 
@@ -148,6 +155,7 @@ void gvm_irq_start(unsigned node)
             exit(EXIT_FAILURE);
         }
         info_report("GiantVM IRQ routing in KVM, transport=shm, irqchip=%s",
+                    !kvm_irqchip_in_kernel() ? "userspace" :
                     kvm_irqchip_is_split() ? "split" : "on");
         return;
     }
