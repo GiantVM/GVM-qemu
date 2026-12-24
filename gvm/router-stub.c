@@ -10,6 +10,10 @@ void start_io_router(void)
     qemu_mutex_init(&io_forwarding_mutex);
 }
 
+void gvm_boot_sync(void)
+{
+}
+
 void disconnect_io_router(void)
 {
 }

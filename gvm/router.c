@@ -58,8 +58,43 @@ char **get_cluster_iplist(uint32_t *len)
     return router_hosts;
 }
 
+/* Each peer sends one notification after machine reset and device setup.
+ * The boot CPU must not issue INIT/SIPI or CPU_ON before remote reset ends.
+ * The receive path must remain independent of the BQL. */
+static QemuSemaphore boot_ready;
+
+void gvm_boot_sync(void)
+{
+    MachineState *ms = MACHINE(qdev_get_machine());
+
+    if (ms->local_cpus == ms->smp.cpus || ms->shm_path) {
+        return;
+    }
+    if (gvm_node_id(ms)) {
+        if (gvm_rpc_notify(0, GVM_BOOT_READY, NULL, 0) < 0) {
+            error_report("GiantVM could not signal boot readiness");
+            exit(EXIT_FAILURE);
+        }
+        return;
+    }
+    /* Peers may still need the BQL here to read the PCI directory. */
+    bql_unlock();
+    for (unsigned i = 1; i < ms->qemu_nums; i++) {
+        if (qemu_sem_timedwait(&boot_ready, 30000) < 0) {
+            error_report("GiantVM timed out waiting for remote CPU setup");
+            exit(EXIT_FAILURE);
+        }
+    }
+    bql_lock();
+}
+
 static int handle_control(int peer, GvmRpcHeader *hdr, void *data)
 {
+    if (hdr->msg_type == GVM_BOOT_READY && hdr->flags == 1 &&
+        !hdr->data_len && peer != 0) {
+        qemu_sem_post(&boot_ready);
+        return 1;
+    }
     if ((hdr->msg_type == SHUTDOWN || hdr->msg_type == EXIT) &&
         hdr->flags == 1 && hdr->data_len == sizeof(int32_t)) {
         /* Observe lifecycle intent before EOF can overtake the worker. */
@@ -164,6 +199,7 @@ void start_io_router(void)
         exit(1);
     }
 
+    qemu_sem_init(&boot_ready, 0);
     gvm_rpc_set_handler(handle_incoming_message);
     gvm_rpc_set_control_handler(handle_control);
 
@@ -195,6 +231,7 @@ void disconnect_io_router(void)
     }
 
     gvm_rpc_cleanup();
+    qemu_sem_destroy(&boot_ready);
 
     g_clear_pointer(&router_hosts, g_strfreev);
     router_hosts_num = 0;

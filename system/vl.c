@@ -2778,6 +2778,7 @@ void qmp_x_exit_preconfig(Error **errp)
     if (!early_router) {
         start_io_router();
     }
+    gvm_boot_sync();
 
     if (incoming) {
         Error *local_err = NULL;

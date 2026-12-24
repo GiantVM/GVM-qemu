@@ -17,6 +17,7 @@ enum forward_type {
     DDEV_MSI,
     DDEV_DIRECTORY_UPDATE,
     DDEV_DIRECTORY_ACK,
+    GVM_BOOT_READY,
 };
 
 typedef int (*GvmArchReceiver)(int peer, GvmRpcHeader *hdr,

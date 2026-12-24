@@ -3083,7 +3083,17 @@ static inline MemTxResult address_space_write_rom_internal(AddressSpace *as,
             ram_ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
             switch (type) {
             case WRITE_DATA:
-                memcpy(ram_ptr, buf, l);
+                /* ELF file data and its zero-filled tail can share a page.
+                 * The tail uses address_space_write(), so acquire DSM
+                 * ownership for the file bytes in writable guest RAM too. */
+                if (dsm_ram_access() && memory_region_is_ram(mr) &&
+                    !memory_region_is_rom(mr)) {
+                    if (dsm_ram_copy(ram_ptr, (void *)buf, l, true) != MEMTX_OK) {
+                        return MEMTX_ERROR;
+                    }
+                } else {
+                    memcpy(ram_ptr, buf, l);
+                }
                 invalidate_and_set_dirty(mr, addr1, l);
                 break;
             case FLUSH_CACHE:
