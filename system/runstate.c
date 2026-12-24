@@ -762,6 +762,11 @@ static bool main_loop_should_exit(int *status)
     }
     request = qemu_shutdown_requested();
     if (request) {
+        /* The signal handler cannot send RPCs. Propagate the host stop
+         * here, before cleanup disconnects the remote KVM channels. */
+        if (request == SHUTDOWN_CAUSE_HOST_SIGNAL && is_main_qemu()) {
+            shutdown_forwarding();
+        }
         qemu_kill_report();
         qemu_system_shutdown(request);
         if (shutdown_action == SHUTDOWN_ACTION_PAUSE) {
