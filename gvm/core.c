@@ -30,6 +30,22 @@ unsigned int kvm_gvm_start(MachineState *machine)
     unsigned int node = gvm_node_id(machine);
     struct kvm_dsm_params params = { 0 };
 
+    if (machine->shm_path) {
+        struct kvm_gvm_shm shared = {
+            .flags = machine->gvm_irq_links ? KVM_GVM_SHM_IRQ : 0,
+            .fd = gvm_shm_session_fd(),
+            .node = node,
+            .nodes = machine->qemu_nums,
+        };
+        int ret = kvm_vm_ioctl(kvm_state, KVM_GVM_SHM_ENABLE, &shared);
+        if (ret < 0) {
+            error_report("Enable shared-memory CPU coordination: %s",
+                         strerror(-ret));
+            exit(EXIT_FAILURE);
+        }
+        return node;
+    }
+
     params.dsm_index = node;
     params.cluster_iplist = (void *) get_cluster_iplist(&params.cluster_iplist_len);
     uint32_t method = gvm_transport_tcp ? KVM_DSM_TRANSPORT_TCP :

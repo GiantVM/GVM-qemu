@@ -121,6 +121,10 @@ int gvm_arm_counter_init(unsigned node)
     if (kvm_check_extension(kvm_state, KVM_CAP_COUNTER_OFFSET) <= 0) {
         return -EOPNOTSUPP;
     }
+    if (gvm_transport_shm) {
+        /* Both VMs see one system counter. Drop per-VM creation offsets. */
+        return set_offset(0);
+    }
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
     if (!frequency) {
         return -EINVAL;

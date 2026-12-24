@@ -841,31 +841,15 @@ void pc_memory_init(PCMachineState *pcms,
 
 #ifdef CONFIG_GVM
     gvm_arch_receive = gvm_x86_receive;
-    if (machine->shm_path) {
-        struct kvm_gvm_shm shared = {
-            .flags = machine->gvm_irq_links ? KVM_GVM_SHM_IRQ : 0,
-            .fd = gvm_shm_session_fd(),
-            .node = gvm_node_id(machine),
-            .nodes = machine->qemu_nums,
-        };
-        int ret = kvm_vm_ioctl(kvm_state, KVM_GVM_SHM_ENABLE, &shared);
-        if (ret < 0) {
-            error_report("Enable shared-memory CPU coordination: %s",
-                         strerror(-ret));
-            exit(EXIT_FAILURE);
-        }
-        if (machine->gvm_irq_links) {
-            gvm_irq_start(shared.node);
-        }
-    }
-    /* Start DSM */
-    if (machine->local_cpus != machine->smp.cpus && !machine->shm_path) {
+    if (machine->local_cpus != machine->smp.cpus) {
         unsigned int node = kvm_gvm_start(machine);
 
         if (machine->gvm_irq_links) {
             gvm_irq_start(node);
         }
-        gvm_tsc_start(node, cpu->env.tsc_khz);
+        if (!machine->shm_path) {
+            gvm_tsc_start(node, cpu->env.tsc_khz);
+        }
     }
 
 #endif

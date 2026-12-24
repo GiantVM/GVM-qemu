@@ -2371,7 +2371,17 @@ static void machvirt_init(MachineState *machine)
     create_gic(vms, sysmem);
 #if defined(CONFIG_GVM) && defined(TARGET_AARCH64)
     if (machine->gvm_irq_links) {
-        gvm_irq_start(gvm_node_id(machine));
+        unsigned int node = gvm_node_id(machine);
+
+        if (machine->shm_path) {
+            int ret = gvm_arm_counter_init(node);
+
+            if (ret < 0) {
+                error_report("GiantVM SHM counter setup failed: %s", strerror(-ret));
+                exit(EXIT_FAILURE);
+            }
+        }
+        gvm_irq_start(node);
     }
 #endif
 

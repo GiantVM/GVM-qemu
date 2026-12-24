@@ -21,7 +21,7 @@ SRST
 ``-gvm-transport tcp|rdma|shm``
     Select the same transport on all nodes of a distributed VM. Requires
     ``-local-cpu``. TCP and RDMA select the corresponding KVM DSM backend.
-    On x86_64, SHM requires ``-shm-path`` and does not enable network DSM. Without
+    On x86_64 and AArch64, SHM requires ``-shm-path`` and bypasses DSM. Without
     an explicit transport, ``-shm-path`` implies SHM, otherwise RDMA is used.
     Conflicting selections are rejected. Omit these options for a regular VM.
 ERST
