@@ -361,7 +361,14 @@ int gvm_rpc_init(int local, int nodes, char **hosts, int base)
         base < 1 || base > 65536 - 2 * nodes * nodes) {
         return -EINVAL;
     }
-    g_ctx.ops = gvm_transport_tcp ? &gvm_tcp_backend : &gvm_rdma_backend;
+    g_ctx.ops = &gvm_tcp_backend;
+    if (!gvm_transport_tcp) {
+#ifdef CONFIG_RDMA
+        g_ctx.ops = &gvm_rdma_backend;
+#else
+        return -EOPNOTSUPP;
+#endif
+    }
     g_ctx.total_nodes = nodes;
     for (int i = 0; i < nodes; i++) {
         if (i == local) {

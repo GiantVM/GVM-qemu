@@ -2808,6 +2808,12 @@ static void gvm_select_transport(const char *method)
                      method);
         exit(EXIT_FAILURE);
     }
+#ifndef CONFIG_RDMA
+    if (!strcmp(method, "rdma")) {
+        error_report("GiantVM RDMA transport is unavailable in this build");
+        exit(EXIT_FAILURE);
+    }
+#endif
     if (gvm_method && strcmp(gvm_method, method)) {
         error_report("conflicting GiantVM transports '%s' and '%s'",
                      gvm_method, method);
@@ -2836,7 +2842,11 @@ static void qemu_init_distributed(MachineState *ms)
         gvm_select_transport("shm");
     }
     if (!gvm_method) {
+#ifdef CONFIG_RDMA
         gvm_select_transport("rdma");
+#else
+        gvm_select_transport("tcp");
+#endif
     }
     gvm_transport_shm = !strcmp(gvm_method, "shm");
     /* SHM reuses the framed protocol without creating TCP sockets. */

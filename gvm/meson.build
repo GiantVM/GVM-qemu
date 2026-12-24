@@ -1,9 +1,13 @@
 if gvm
-  system_ss.add(files('topology.c', 'transport/tcp.c', 'transport/rdma.c',
+  system_ss.add(files('topology.c', 'transport/tcp.c',
                       'transport/transport.c', 'transport/shm.c', 'transport/rpc.c',
                       'router.c', 'device/rpc.c', 'device/io.c',
-                      'control/lifecycle.c'), rdma)
-  specific_ss.add(files('core.c', 'cpu.c', 'device/dma.c', 'gvm-irq.c'), rdma)
+                      'control/lifecycle.c'))
+  if rdma.found()
+    system_ss.add(files('transport/rdma.c'), rdma)
+    specific_ss.add(rdma)
+  endif
+  specific_ss.add(files('core.c', 'cpu.c', 'device/dma.c', 'gvm-irq.c'))
   specific_ss.add(when: ['TARGET_AARCH64', 'CONFIG_KVM'],
                   if_true: files('clock/sync.c', 'clock/counter.c',
                                  '../target/arm/gvm/timer.c'))

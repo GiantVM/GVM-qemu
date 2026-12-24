@@ -196,10 +196,10 @@ option('rbd', type : 'feature', value : 'auto',
        description: 'Ceph block device driver')
 option('opengl', type : 'feature', value : 'auto',
        description: 'OpenGL support')
-option('gvm', type : 'feature', value : 'disabled',
-       description: 'GiantVM distributed x86_64 and AArch64 virtual machines')
+option('gvm', type : 'feature', value : 'auto',
+       description: 'GiantVM on Linux KVM (x86_64, AArch64 and RISC-V)')
 option('rdma', type : 'feature', value : 'auto',
-       description: 'Enable RDMA-based migration')
+       description: 'RDMA migration and GiantVM RDMA transport')
 option('gtk', type : 'feature', value : 'auto',
        description: 'GTK+ user interface')
 option('sdl', type : 'feature', value : 'auto',

@@ -142,6 +142,7 @@ static int handle_incoming_message(int peer, GvmRpcHeader *hdr, void *data)
     return ret;
 }
 
+#ifdef CONFIG_RDMA
 static bool router_get_recv_cq_events(Object *obj, Error **errp)
 {
     return gvm_rpc_get_recv_cq_events();
@@ -178,6 +179,7 @@ static void router_set_rpc_spin_ns(Object *obj, Visitor *v, const char *name,
         error_setg(errp, "RDMA RPC spin budget must be in 0..20000 ns");
     }
 }
+#endif
 
 static char *router_get_method(Object *obj, Error **errp)
 {
@@ -214,12 +216,14 @@ void start_io_router(void)
     }
 
     object_property_add_str(OBJECT(ms), "gvm-method", router_get_method, NULL);
+#ifdef CONFIG_RDMA
     object_property_add_bool(OBJECT(ms), "ddev-rdma-recv-cq-events",
                              router_get_recv_cq_events,
                              router_set_recv_cq_events);
     object_property_add(OBJECT(ms), "ddev-rdma-rpc-spin-ns", "uint64",
                         router_get_rpc_spin_ns, router_set_rpc_spin_ns,
                         NULL, NULL);
+#endif
 }
 
 void disconnect_io_router(void)

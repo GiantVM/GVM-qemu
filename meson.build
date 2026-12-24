@@ -1930,7 +1930,8 @@ rdma = not_found
 if not get_option('rdma').auto() or have_system
   rdma_libs = [cc.find_library('rdmacm', has_headers: ['rdma/rdma_cma.h'],
                                required: get_option('rdma')),
-               cc.find_library('ibverbs', required: get_option('rdma'))]
+               cc.find_library('ibverbs', has_headers: ['infiniband/verbs.h'],
+                               required: get_option('rdma'))]
   rdma = declare_dependency(dependencies: rdma_libs)
   foreach lib: rdma_libs
     if not lib.found()
@@ -1939,14 +1940,19 @@ if not get_option('rdma').auto() or have_system
   endforeach
 endif
 
+# CONFIG_GVM is host-wide. Do not link KVM-only code into unrelated
+# system emulators when configure builds a multi-target QEMU tree.
+gvm_systems = []
+foreach target : target_dirs
+  if target.endswith('-softmmu')
+    gvm_systems += target
+  endif
+endforeach
 gvm = get_option('gvm').require(
   host_os == 'linux' and 'CONFIG_KVM' in accelerators and
-  (('x86_64-softmmu' in target_dirs and 'x86_64-softmmu' in kvm_targets) or
-   ('aarch64-softmmu' in target_dirs and 'aarch64-softmmu' in kvm_targets) or
-   ('riscv64-softmmu' in target_dirs and 'riscv64-softmmu' in kvm_targets)),
-  error_message: 'GiantVM requires Linux x86_64, aarch64 or riscv64 system emulation with KVM'
-).require(rdma.found(),
-  error_message: 'GiantVM requires the RDMA libraries (librdmacm and libibverbs)'
+  gvm_systems.length() == 1 and gvm_systems[0] in kvm_targets and
+  gvm_systems[0] in ['x86_64-softmmu', 'aarch64-softmmu', 'riscv64-softmmu'],
+  error_message: 'GiantVM needs Linux KVM and a single native x86_64, aarch64 or riscv64 system target'
 ).allowed()
 
 cacard = not_found

@@ -1,13 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Cross-host calibration only. No guest read takes this path. */
 #include "qemu/osdep.h"
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include "clock.h"
-#include "verbs.h"
 #include "qemu/error-report.h"
 #include "qemu/thread.h"
 #include "gvm/router.h"
 #include "gvm/transport/transport.h"
+#ifdef CONFIG_RDMA
 #include <rdma/rdma_cma.h>
+#include "verbs.h"
+#endif
 
 #define CLOCK_PORT 47852
 #define BURST 16
@@ -21,7 +25,9 @@ typedef struct ClockHello {
 } ClockHello;
 
 static uint32_t khz, hz_remainder;
+#ifdef CONFIG_RDMA
 static bool allow_ib;
+#endif
 static uint64_t epoch;
 static QemuSemaphore ready;
 static bool active;
@@ -46,6 +52,7 @@ static bool transfer(int fd, void *data, size_t len, bool write_data)
     return true;
 }
 
+#ifdef CONFIG_RDMA
 /* Only use the local IB port carrying this connection. */
 static void clock_ib(int fd, ClockHello *hello)
 {
@@ -69,6 +76,7 @@ static void clock_ib(int fd, ClockHello *hello)
     }
     rdma_destroy_id(id);
 }
+#endif
 
 static bool handshake(int fd, bool leader, bool *ib)
 {
@@ -78,14 +86,16 @@ static bool handshake(int fd, bool leader, bool *ib)
     }, peer;
     int one = 1;
     struct timeval timeout = { .tv_sec = 5 };
-    uint8_t ok, other;
+    uint8_t ok = 0, other;
 
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+#ifdef CONFIG_RDMA
     if (allow_ib) {
         clock_ib(fd, &self);
     }
+#endif
     if (!transfer(fd, &self, sizeof(self), true) ||
         !transfer(fd, &peer, sizeof(peer), false) ||
         peer.magic != HELLO || peer.khz != khz ||
@@ -95,20 +105,25 @@ static bool handshake(int fd, bool leader, bool *ib)
     if (!leader) {
         epoch = peer.epoch;
     }
+#ifdef CONFIG_RDMA
     ok = self.qpn && peer.qpn && (hws.ah = hws_ah(peer.lid));
+#endif
     if (!transfer(fd, &ok, 1, true) || !transfer(fd, &other, 1, false)) {
         return false;
     }
     *ib = ok && other;
+#ifdef CONFIG_RDMA
     hws.rqpn = peer.qpn;
     hws.sw = self.software || peer.software;
     /* Collect a long enough baseline for NIC cycles -> local counter. */
     if (*ib && !hws.sw) {
         g_usleep(250000);
     }
+#endif
     return true;
 }
 
+#ifdef CONFIG_RDMA
 static uint64_t stamp(uint64_t t)
 {
     return hws.sw ? t : hws_cyc_to_ns(t);
@@ -144,6 +159,7 @@ static bool reply_ib(void)
     }
     return true;
 }
+#endif
 
 static bool reply_once(int fd, bool *ib)
 {
@@ -154,16 +170,20 @@ static bool reply_once(int fd, bool *ib)
     }
     uint64_t reply[2] = { gvm_clock_read(), 0 };
 
+#ifdef CONFIG_RDMA
     if (cmd && *ib && !hws.sw) {
         hws_map_sample();
     }
+#endif
     reply[1] = gvm_clock_read();
     if (!transfer(fd, reply, sizeof(reply), true)) {
         return false;
     }
+#ifdef CONFIG_RDMA
     if (cmd && *ib && !reply_ib()) {
         *ib = false;
     }
+#endif
     return true;
 }
 
@@ -223,6 +243,7 @@ static void *serve(void *opaque)
     return NULL;
 }
 
+#ifdef CONFIG_RDMA
 static bool probe_ib(uint32_t seq, uint64_t t[4])
 {
     struct hws_msg m = { .type = 1, .seq = seq };
@@ -253,6 +274,7 @@ static bool probe_ib(uint32_t seq, uint64_t t[4])
     }
     return seen == 7;
 }
+#endif
 
 static bool ping(int fd, uint8_t cmd, uint64_t t[4])
 {
@@ -269,6 +291,7 @@ static bool measure(int fd, bool *ib, ClockPoint *p)
 {
     uint64_t best = UINT64_MAX, t[4] = { 0 };
 
+#ifdef CONFIG_RDMA
     if (*ib) {
         if (!hws.sw) {
             hws_map_sample();
@@ -277,14 +300,17 @@ static bool measure(int fd, bool *ib, ClockPoint *p)
             return false;
         }
     }
+#endif
     for (unsigned i = 0; i < BURST; i++) {
         uint64_t delay;
 
+#ifdef CONFIG_RDMA
         if (*ib && !probe_ib(i, t)) {
             warn_report("GVM clock: IB exchange lost, using TCP");
             *ib = false;
             return measure(fd, ib, p);
         }
+#endif
         if (!*ib && !ping(fd, 0, t)) {
             return false;
         }
@@ -358,7 +384,9 @@ void gvm_clock_start(unsigned node, uint64_t hz, GvmClockApply apply,
     int one = 1, fd;
 
     apply_sample = apply;
+#ifdef CONFIG_RDMA
     allow_ib = use_ib;
+#endif
     khz = hz / 1000;
     hz_remainder = hz % 1000;
     fd = socket(AF_INET, SOCK_STREAM, 0);
