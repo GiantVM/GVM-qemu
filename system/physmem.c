@@ -2145,7 +2145,7 @@ err:
     error_setg_errno(errp, errno, "cannot set up shared memory");
     return NULL;
 #else
-    error_setg(errp, "GiantVM shared RAM requires --enable-gvm");
+    error_setg(errp, "GiantVM shared RAM is unavailable in this build");
     return NULL;
 #endif
 

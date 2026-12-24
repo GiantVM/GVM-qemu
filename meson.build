@@ -1948,12 +1948,9 @@ foreach target : target_dirs
     gvm_systems += target
   endif
 endforeach
-gvm = get_option('gvm').require(
-  host_os == 'linux' and 'CONFIG_KVM' in accelerators and
-  gvm_systems.length() == 1 and gvm_systems[0] in kvm_targets and
-  gvm_systems[0] in ['x86_64-softmmu', 'aarch64-softmmu', 'riscv64-softmmu'],
-  error_message: 'GiantVM needs Linux KVM and a single native x86_64, aarch64 or riscv64 system target'
-).allowed()
+gvm = (host_os == 'linux' and 'CONFIG_KVM' in accelerators and
+       gvm_systems.length() == 1 and gvm_systems[0] in kvm_targets and
+       gvm_systems[0] in ['x86_64-softmmu', 'aarch64-softmmu', 'riscv64-softmmu'])
 
 cacard = not_found
 if not get_option('smartcard').auto() or have_system

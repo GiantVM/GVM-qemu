@@ -46,8 +46,9 @@ system target with KVM. Build on each host as follows::
     ./qemu-system-"$target" -help | grep -E 'local-cpu|gvm-transport|shm-path'
 
 The supported native target names are ``x86_64``, ``aarch64`` and
-``riscv64``. The optional ``--enable-gvm`` flag makes configuration fail
-if GiantVM cannot be built. Use ``--disable-gvm`` to omit it.
+``riscv64``. Check the configure summary for **GiantVM support** and
+**RDMA support**. Builds that include multiple system targets omit
+GiantVM. Use a separate build directory for each native target.
 
 **Ordinary single-host VM.** Use your usual QEMU command without
 ``-local-cpu``, ``-gvm-transport`` or ``-shm-path``. This works with

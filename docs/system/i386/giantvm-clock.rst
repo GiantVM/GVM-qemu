@@ -1,8 +1,9 @@
 GiantVM virtual time on x86
 ===========================
 
-Build with ``--enable-gvm``. Use the same QEMU and KVM versions on every
-owner. A network DSM machine with a stable, nonstop host TSC, hardware
+Build QEMU with ``--target-list=x86_64-softmmu --enable-kvm`` on Linux.
+Use the same QEMU and KVM versions on every owner.
+A network DSM machine with a stable, nonstop host TSC, hardware
 TSC scaling and matching nominal TSC frequencies calibrates automatically.
 Plain KVM and same-host SHM do not start this service. Hosts without
 KVM_CAP_GVM_TSC or with a custom, mismatched guest TSC frequency retain
